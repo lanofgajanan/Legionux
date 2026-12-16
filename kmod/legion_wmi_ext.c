@@ -417,7 +417,7 @@ DEFINE_OTHER_CAP_ATTR(cpu_temp_limit, CAP_CPU_TEMP_LIMIT, 60, 105);
 DEFINE_OTHER_CAP_ATTR(apu_sppt_limit, CAP_APU_SPPT_LIMIT, 10, 200);
 DEFINE_OTHER_CAP_ATTR(cpu_cross_load, CAP_CPU_CROSS_LOAD, 10, 200);
 DEFINE_OTHER_CAP_ATTR(gpu_power_boost, CAP_GPU_POWER_BOOST, 0, 50);
-DEFINE_OTHER_CAP_ATTR(gpu_ctgp, CAP_GPU_CTGP, 35, 175);
+DEFINE_OTHER_CAP_ATTR(gpu_ctgp, CAP_GPU_CTGP, 20, 175);
 DEFINE_OTHER_CAP_ATTR(gpu_temp_limit, CAP_GPU_TEMP_LIMIT, 65, 95);
 DEFINE_OTHER_CAP_ATTR(gpu_to_cpu_boost, CAP_GPU_TO_CPU_BOOST, 0, 50);
 
@@ -447,8 +447,70 @@ static ssize_t _name##_store(struct kobject *kobj, struct kobj_attribute *attr,	
 static struct kobj_attribute attr_##_name = __ATTR_RW(_name)
 
 DEFINE_GZ_ATTR(gsync_status, GZ_GET_GSYNC_STATUS, GZ_SET_GSYNC_STATUS, 0, 1);
-DEFINE_GZ_ATTR(win_key_lock, GZ_GET_WINKEY_STATUS, GZ_SET_WINKEY_STATUS, 0, 1);
-DEFINE_GZ_ATTR(touchpad_lock, GZ_GET_TP_STATUS, GZ_SET_TP_STATUS, 0, 1);
+
+static ssize_t win_key_lock_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	u32 val = 0;
+	int ret;
+
+	if (!cap_sup_wk)
+		return sysfs_emit(buf, "0\n");
+	ret = gz_get(GZ_GET_WINKEY_STATUS, &val);
+	if (ret)
+		return ret;
+	return sysfs_emit(buf, "%u\n", val);
+}
+
+static ssize_t win_key_lock_store(struct kobject *kobj, struct kobj_attribute *attr,
+				  const char *buf, size_t count)
+{
+	u32 val, rb = 0;
+	int ret;
+
+	if (kstrtou32(buf, 0, &val) || val > 1)
+		return -EINVAL;
+	if (!cap_sup_wk)
+		return -EOPNOTSUPP;
+	ret = gz_set(GZ_SET_WINKEY_STATUS, val);
+	if (ret)
+		return ret;
+	if (gz_get(GZ_GET_WINKEY_STATUS, &rb) == 0 && rb == val)
+		return count;
+	return -EOPNOTSUPP;
+}
+static struct kobj_attribute attr_win_key_lock = __ATTR_RW(win_key_lock);
+
+static ssize_t touchpad_lock_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)
+{
+	u32 val = 0;
+	int ret;
+
+	if (!cap_sup_tp)
+		return sysfs_emit(buf, "0\n");
+	ret = gz_get(GZ_GET_TP_STATUS, &val);
+	if (ret)
+		return ret;
+	return sysfs_emit(buf, "%u\n", val);
+}
+
+static ssize_t touchpad_lock_store(struct kobject *kobj, struct kobj_attribute *attr,
+				   const char *buf, size_t count)
+{
+	u32 val, rb = 0;
+	int ret;
+
+	if (kstrtou32(buf, 0, &val) || val > 1)
+		return -EINVAL;
+	if (!cap_sup_tp)
+		return -EOPNOTSUPP;
+	ret = gz_set(GZ_SET_TP_STATUS, val);
+	if (ret)
+		return ret;
+	if (gz_get(GZ_GET_TP_STATUS, &rb) == 0 && rb == val)
+		return count;
+	return -EOPNOTSUPP;
+}
+static struct kobj_attribute attr_touchpad_lock = __ATTR_RW(touchpad_lock);
 
 /* iGPU Mode: try GameZone if supported, fall back to LENOVO_OTHER_METHOD CAP_IGPU_MODE */
 static ssize_t igpu_mode_show(struct kobject *kobj, struct kobj_attribute *attr, char *buf)

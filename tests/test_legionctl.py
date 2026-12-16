@@ -787,6 +787,7 @@ class GuiTests(unittest.TestCase):
         # 3. Reboot-pending guard on Update Driver button & download progress rendering
         dummy_snap = DaemonClientRpcTests()._dummy_snapshot()
         app = LegionGuiApp()
+        app.set_application_id("io.legionux.LegionCtl.TestCurve")
         app.set_flags(Gio.ApplicationFlags.NON_UNIQUE)
         app.register(None)
         with mock.patch("legionctl.gui.app.LegionClient") as mock_cli_cls:
@@ -1077,6 +1078,151 @@ class GuiTests(unittest.TestCase):
                 "Fatal NVIDIA Xid hardware/driver fault: Xid 79",
                 update_initramfs=False,
             )
+
+    def test_interactive_fan_curve_canvas_and_hardware_capability_guards(self) -> None:
+        try:
+            import gi
+
+            gi.require_version("Gtk", "4.0")
+            gi.require_version("Gdk", "4.0")
+            gi.require_version("Gio", "2.0")
+            from gi.repository import Gio, Gtk  # type: ignore
+        except Exception as exc:
+            self.skipTest(f"GTK4 not available: {exc}")
+
+        import legionctl.gui.widgets as gui_widgets
+        from legionctl.core.nvidia_driver import NvidiaDriverStatus
+        from legionctl.core.system_ctrl import SystemController
+        from legionctl.gui.app import LegionGuiApp, LegionMainWindow
+
+        Gtk.init()
+
+        commits: list[tuple[str, list[FanCurvePoint]]] = []
+        selections: list[tuple[str, int]] = []
+        d_cfg = FanCurveConfig()
+        canvas = gui_widgets.FanCurveCanvas(
+            on_curve_commit=lambda ch, pts: commits.append((ch, pts)),
+            on_selection_changed=lambda ch, idx: selections.append((ch, idx)),
+        )
+        canvas.update_data(d_cfg.cpu_points, d_cfg.gpu_points, cpu_temp=52.0, gpu_temp=48.0)
+        sw, sh = canvas._last_surf_size
+
+        # 1. Click without movement selects GPU point 4 (72°C, 4100 RPM) without firing commit
+        gx, gy = canvas._point_to_xy(72, 4100, sw, sh)
+        canvas._on_drag_begin(None, gx, gy)  # type: ignore[arg-type]
+        canvas._on_drag_end(None, 0.0, 0.0)  # type: ignore[arg-type]
+        self.assertEqual((canvas.selected_channel, canvas.selected_index), ("gpu", 3))
+        self.assertEqual(len(commits), 0)
+
+        # 2. Dragging CPU point 3 (65°C, 3000 RPM) clamps X between neighbors (55+2=57..75-2=73)
+        #    and ignores background poll overwrite mid-drag, committing once on drag-end
+        cx, cy = canvas._point_to_xy(65, 3000, sw, sh)
+        tx_far, ty_high = canvas._point_to_xy(90, 4400, sw, sh)
+        canvas._on_drag_begin(None, cx, cy)  # type: ignore[arg-type]
+        self.assertEqual((canvas.selected_channel, canvas.selected_index), ("cpu", 2))
+        canvas._on_drag_update(None, tx_far - cx, ty_high - cy)  # type: ignore[arg-type]
+        # Background poll mid-drag must not clobber active drag point
+        canvas.update_data(d_cfg.cpu_points, d_cfg.gpu_points, cpu_temp=54.0, gpu_temp=49.0)
+        dragged_pt = canvas.get_selected_point()
+        self.assertIsNotNone(dragged_pt)
+        self.assertEqual(dragged_pt.temp_c, 73)  # Clamped below neighbor 75°C - 2°C
+        self.assertGreaterEqual(dragged_pt.rpm, 4350)
+        self.assertLessEqual(dragged_pt.rpm, 4450)
+        canvas._on_drag_end(None, tx_far - cx, ty_high - cy)  # type: ignore[arg-type]
+        self.assertEqual(len(commits), 1)
+        self.assertEqual(commits[0][0], "cpu")
+        self.assertEqual(commits[0][1][2].temp_c, 73)
+
+        # 3. Verify SystemController capability guard for unsupported win_key_lock / touchpad_lock
+        with tempfile.TemporaryDirectory() as tmp:
+            ext = Path(tmp)
+            (ext / "capabilities").write_text(
+                "support_winkey=0\nsupport_touchpad=0\n", encoding="utf-8"
+            )
+            (ext / "win_key_lock").write_text("1\n", encoding="utf-8")
+            (ext / "touchpad_lock").write_text("1\n", encoding="utf-8")
+            (ext / "flip_to_start").write_text("1\n", encoding="utf-8")
+            sctl = SystemController()
+            with mock.patch("legionctl.core.system_ctrl.find_ext_module", return_value=ext):
+                st = sctl.get_status()
+                self.assertFalse(st.win_key_lock_supported)
+                self.assertFalse(st.touchpad_lock_supported)
+                self.assertIsNone(st.win_key_lock)
+                self.assertIsNone(st.touchpad_lock)
+                with self.assertRaises(HardwareUnsupportedError):
+                    sctl.set_ext_toggle("win_key_lock", False)
+                with self.assertRaises(HardwareUnsupportedError):
+                    sctl.set_ext_toggle("touchpad_lock", False)
+
+        # 4. Verify GUI 1-based fan channel indexes, P1..P6 curve point editing, and unsupported guards
+        dummy_snap = DaemonClientRpcTests()._dummy_snapshot()
+        dummy_snap.power_fan.ac_online = True
+        dummy_snap.system.ac_online = True
+        dummy_snap.power_fan.fans = [
+            FanChannelStatus(1, "CPU Fan", 1800, 0, 1800, 5400),
+            FanChannelStatus(2, "GPU Fan", 1800, 0, 1800, 5400),
+        ]
+        dummy_snap.gpu.power_limit_writable = False
+        dummy_snap.gpu.wmi_limits_supported = False
+        dummy_snap.system.win_key_lock_supported = False
+        dummy_snap.system.touchpad_lock_supported = False
+
+        app = LegionGuiApp()
+        app.set_application_id("io.legionux.LegionCtl.TestCurve2")
+        app.set_flags(Gio.ApplicationFlags.NON_UNIQUE)
+        app.register(None)
+        with mock.patch("legionctl.gui.app.LegionClient") as mock_cli_cls:
+            cli = mock_cli_cls.return_value
+            cli.get_snapshot.return_value = dummy_snap
+            cli.daemon_available.return_value = True
+            cli.get_nvidia_status.return_value = NvidiaDriverStatus.from_dict(
+                {"installed_package": "nvidia-driver-620-open", "loaded_version": "620.73.04"}
+            )
+            cli.get_nvidia_job_status.return_value = {"state": "idle", "percent": 0.0}
+
+            win = LegionMainWindow(app)
+            try:
+                win._apply_snapshot(dummy_snap, True)
+                # Unsupported VBIOS / WMI controls are cleanly insensitive instead of throwing or sticking ON
+                self.assertFalse(win.gpu_power_slider.scale.get_sensitive())
+                self.assertFalse(win.gpu_wmi_ctgp.scale.get_sensitive())
+                self.assertFalse(win.sys_winkey_row.switch.get_sensitive())
+                self.assertFalse(win.sys_tp_row.switch.get_sensitive())
+
+                # Synchronous _run_async execution check for 1-based fan index and curve point stepper
+                def _sync_run(_lbl, fn, **_kw):
+                    fn()
+
+                with mock.patch.object(win, "_run_async", side_effect=_sync_run):
+                    win._set_manual_fan(0, 2600)
+                    cli.set_fan_target.assert_called_with(1, 2600)
+                    win._set_manual_fan(1, 3200)
+                    cli.set_fan_target.assert_called_with(2, 3200)
+
+                    win._select_curve_channel("gpu")
+                    win._select_curve_point_idx(3)  # P4 (72°C, 4100 RPM)
+                    win._step_selected_curve_point(temp_delta=2, rpm_delta=200)
+                    cli.update_fan_curve.assert_called_once()
+                    sent_gpu = cli.update_fan_curve.call_args.kwargs["gpu_points"]
+                    self.assertEqual(sent_gpu[3]["temp_c"], 74)
+                    self.assertEqual(sent_gpu[3]["rpm"], 4300)
+            finally:
+                win.close()
+
+        # 5. Daemon set_fan_curve immediately steps curve_engine when enabled on AC
+        with tempfile.TemporaryDirectory() as tmp:
+            with mock.patch("legionctl.daemon.load_config", return_value=LegionConfig()), mock.patch(
+                "legionctl.daemon.save_config"
+            ), mock.patch("legionctl.daemon.is_ac_online", return_value=True):
+                daemon = LegionDaemon(socket_path=str(Path(tmp) / "legionctld.sock"))
+                daemon.pf.get_cpu_temp_c = mock.Mock(return_value=65.0)
+                daemon.gpu.get_temp_c = mock.Mock(return_value=55)
+                daemon.curve_engine.step = mock.Mock(
+                    return_value={"cpu_target_rpm": 3000, "gpu_target_rpm": 2400, "ec_step": 6}
+                )
+                daemon.dispatch("set_fan_curve", {"enabled": True})
+                daemon.curve_engine.step.assert_called_once()
+                self.assertEqual(daemon._last_curve_targets["ec_step"], 6)
 
 
 if __name__ == "__main__":

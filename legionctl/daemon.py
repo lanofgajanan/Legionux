@@ -390,7 +390,18 @@ class LegionDaemon:
                 )
                 self.curve_engine.reset()
                 save_config(self.cfg)
-                if not self.cfg.fan_curve.enabled:
+                if self.cfg.fan_curve.enabled:
+                    self._user_full_speed = False
+                    if is_ac_online():
+                        try:
+                            cpu_t = self.pf.get_cpu_temp_c()
+                            gpu_t = self.gpu.get_temp_c()
+                            self._last_curve_targets = self.curve_engine.step(
+                                self.pf, cpu_t, float(gpu_t) if gpu_t is not None else None
+                            )
+                        except Exception as exc:
+                            print(f"[legionctld] immediate fan curve step error: {exc}", flush=True)
+                else:
                     self._last_curve_targets = {}
                     try:
                         self.pf.set_fans_auto()

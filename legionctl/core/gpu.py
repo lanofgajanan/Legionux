@@ -112,6 +112,8 @@ class GpuStatus:
     wmi_temp_limit_c: int | None
     wmi_gpu_to_cpu_boost_w: int | None
     ext_module_loaded: bool
+    power_limit_writable: bool = True
+    wmi_limits_supported: bool = True
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "GpuStatus":
@@ -142,6 +144,8 @@ class GpuStatus:
             wmi_temp_limit_c=data.get("wmi_temp_limit_c"),
             wmi_gpu_to_cpu_boost_w=data.get("wmi_gpu_to_cpu_boost_w"),
             ext_module_loaded=bool(data.get("ext_module_loaded", False)),
+            power_limit_writable=bool(data.get("power_limit_writable", True)),
+            wmi_limits_supported=bool(data.get("wmi_limits_supported", True)),
         )
 
 
@@ -235,6 +239,7 @@ class GpuController:
         name = driver = pstate = None
         temp_c = gpu_clk = mem_clk = gpu_util = mem_used = mem_total = None
         pwr_draw = pwr_lim = pwr_def = pwr_min = pwr_max = None
+        pwr_writable = False
         core_off = mem_off = None
 
         with _NvmlSession() as nv:
@@ -252,10 +257,13 @@ class GpuController:
                     temp_c = int(u.value)
                 if lib.nvmlDeviceGetPowerUsage(dev, ctypes.byref(u)) == NVML_SUCCESS:
                     pwr_draw = round(u.value / 1000.0, 2)
+                mgmt_u = ctypes.c_uint()
+                mgmt_rc = lib.nvmlDeviceGetPowerManagementLimit(dev, ctypes.byref(mgmt_u))
+                pwr_writable = mgmt_rc == NVML_SUCCESS
                 if lib.nvmlDeviceGetEnforcedPowerLimit(dev, ctypes.byref(u)) == NVML_SUCCESS:
                     pwr_lim = round(u.value / 1000.0, 1)
-                elif lib.nvmlDeviceGetPowerManagementLimit(dev, ctypes.byref(u)) == NVML_SUCCESS:
-                    pwr_lim = round(u.value / 1000.0, 1)
+                elif pwr_writable:
+                    pwr_lim = round(mgmt_u.value / 1000.0, 1)
                 if lib.nvmlDeviceGetPowerManagementDefaultLimit(dev, ctypes.byref(u)) == NVML_SUCCESS:
                     pwr_def = round(u.value / 1000.0, 1)
 
@@ -291,6 +299,11 @@ class GpuController:
         gsync = read_int(ext / "gsync_status") if ext else None
         igpu = read_int(ext / "igpu_mode") if ext else None
         working_mode = self._decode_working_mode(gsync, igpu)
+        raw_ctgp = read_int(ext / "gpu_ctgp") if ext else None
+        raw_boost = read_int(ext / "gpu_power_boost") if ext else None
+        raw_temp = read_int(ext / "gpu_temp_limit") if ext else None
+        raw_g2c = read_int(ext / "gpu_to_cpu_boost") if ext else None
+        wmi_sup = bool((raw_ctgp and raw_ctgp > 0) or (raw_temp and raw_temp > 0)) if ext else False
 
         return GpuStatus(
             name=name,
@@ -314,11 +327,13 @@ class GpuController:
             gsync_status=gsync,
             igpu_mode=igpu,
             gpu_working_mode=working_mode,
-            wmi_ctgp_w=read_int(ext / "gpu_ctgp") if ext else None,
-            wmi_power_boost_w=read_int(ext / "gpu_power_boost") if ext else None,
-            wmi_temp_limit_c=read_int(ext / "gpu_temp_limit") if ext else None,
-            wmi_gpu_to_cpu_boost_w=read_int(ext / "gpu_to_cpu_boost") if ext else None,
+            wmi_ctgp_w=raw_ctgp if wmi_sup else None,
+            wmi_power_boost_w=raw_boost if wmi_sup else None,
+            wmi_temp_limit_c=raw_temp if wmi_sup else None,
+            wmi_gpu_to_cpu_boost_w=raw_g2c if wmi_sup else None,
             ext_module_loaded=ext is not None,
+            power_limit_writable=pwr_writable,
+            wmi_limits_supported=wmi_sup,
         )
 
     @staticmethod
@@ -424,6 +439,11 @@ class GpuController:
         if not attr:
             raise ValueError(f"Unknown GPU WMI setting '{name}'. Valid: ctgp, boost, temp, gpu_to_cpu")
         write_text(ext / attr, str(value))
+        rb = read_int(ext / attr)
+        if rb is not None and rb != int(value):
+            raise HardwareUnsupportedError(
+                f"GPU WMI '{name}' override is not supported by this BIOS firmware (managed by Thermal Mode)."
+            )
 
     # --- Extended NVML Runtime Controls & Health Monitoring ---
     @staticmethod

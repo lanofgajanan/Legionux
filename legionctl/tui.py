@@ -273,10 +273,18 @@ class LegionTUI:
             return items
 
         if self.tab == 2:
+            pwr_val = (
+                f"< {gpu.power_limit_w or gpu.power_default_w or 50:g} W >"
+                if gpu.power_limit_writable
+                else f"{gpu.power_limit_w or gpu.power_default_w or 50:g} W (Thermal Mode auto)"
+            )
+            ctgp_s = f"< {gpu.wmi_ctgp_w} W >" if (gpu.wmi_limits_supported and gpu.wmi_ctgp_w is not None) else "Auto (BIOS)"
+            boost_s = f"< {gpu.wmi_power_boost_w} W >" if (gpu.wmi_limits_supported and gpu.wmi_power_boost_w is not None) else "Auto (BIOS)"
+            temp_s = f"< {gpu.wmi_temp_limit_c} °C >" if (gpu.wmi_limits_supported and gpu.wmi_temp_limit_c is not None) else "87 °C (VBIOS auto)"
             items = [
                 (
                     f"GPU Power Limit ({int(gpu.power_min_w or 5)}..{int(gpu.power_max_w or 115)}W)",
-                    f"< {gpu.power_limit_w or gpu.power_default_w or 50:g} W >",
+                    pwr_val,
                     ("gpu_power", None),
                 ),
                 (
@@ -295,9 +303,9 @@ class LegionTUI:
                     f"< {gpu.gpu_working_mode or 'needs legion_wmi_ext'} >",
                     ("cycle_gpu_mode", None),
                 ),
-                ("WMI cTGP Limit", f"< {gpu.wmi_ctgp_w if gpu.wmi_ctgp_w is not None else 'n/a'} W >", ("gpu_wmi", "ctgp")),
-                ("WMI Dynamic Boost (PPAB)", f"< {gpu.wmi_power_boost_w if gpu.wmi_power_boost_w is not None else 'n/a'} W >", ("gpu_wmi", "boost")),
-                ("WMI GPU Temp Limit", f"< {gpu.wmi_temp_limit_c if gpu.wmi_temp_limit_c is not None else 'n/a'} °C >", ("gpu_wmi", "temp")),
+                ("WMI cTGP Limit", ctgp_s, ("gpu_wmi", "ctgp")),
+                ("WMI Dynamic Boost (PPAB)", boost_s, ("gpu_wmi", "boost")),
+                ("WMI GPU Temp Limit", temp_s, ("gpu_wmi", "temp")),
             ]
             return items
 
@@ -321,8 +329,16 @@ class LegionTUI:
                 ("Fn-Lock", self._onoff(sys_st.fn_lock), ("vpc_toggle", "fn_lock")),
                 ("Camera Power", self._onoff(sys_st.camera_power), ("vpc_toggle", "camera_power")),
                 ("White Keyboard Backlight", f"< {sys_st.kbd_backlight}/{sys_st.kbd_backlight_max} >", ("kbd_bl", None)),
-                ("Win-Key Lock (WMI)", self._onoff(sys_st.win_key_lock), ("ext_toggle", "win_key_lock")),
-                ("Touchpad Lock (WMI)", self._onoff(sys_st.touchpad_lock), ("ext_toggle", "touchpad_lock")),
+                (
+                    "Win-Key Lock (WMI)",
+                    "n/a (unsupported)" if (pf.ext_module_loaded and not sys_st.win_key_lock_supported) else self._onoff(sys_st.win_key_lock),
+                    ("ext_toggle", "win_key_lock"),
+                ),
+                (
+                    "Touchpad Lock (WMI)",
+                    "n/a (unsupported)" if (pf.ext_module_loaded and not sys_st.touchpad_lock_supported) else self._onoff(sys_st.touchpad_lock),
+                    ("ext_toggle", "touchpad_lock"),
+                ),
                 ("Flip-to-Start (WMI)", self._onoff(sys_st.flip_to_start), ("ext_toggle", "flip_to_start")),
             ]
 

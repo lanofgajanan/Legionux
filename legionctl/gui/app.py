@@ -405,13 +405,13 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         )
         self.th_fan1_ctrl = FanSpeedControlRow(
             "CPU fan target",
-            lambda rpm: self._run_async(f"CPU Fan -> {rpm} RPM", lambda: self.client.set_fan_target(0, rpm)),
+            lambda rpm: self._set_manual_fan(0, rpm),
             lambda: self._run_async("All fans returned to Auto", self.client.set_fans_auto),
             accent="cyan",
         )
         self.th_fan2_ctrl = FanSpeedControlRow(
             "GPU fan target",
-            lambda rpm: self._run_async(f"GPU Fan -> {rpm} RPM", lambda: self.client.set_fan_target(1, rpm)),
+            lambda rpm: self._set_manual_fan(1, rpm),
             lambda: self._run_async("All fans returned to Auto", self.client.set_fans_auto),
             accent="amber",
         )
@@ -490,18 +490,59 @@ class LegionMainWindow(Gtk.ApplicationWindow):
 
         plot_wrap = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         plot_wrap.add_css_class("legion-inset")
-        self.curve_canvas = FanCurveCanvas()
+        self.curve_canvas = FanCurveCanvas(
+            on_curve_commit=self._on_canvas_curve_commit,
+            on_selection_changed=self._on_canvas_selection_changed,
+        )
         plot_wrap.append(self.curve_canvas)
 
-        self.th_cpu_curve_pt = SelectorRow(
-            "CPU Curve Anchor Tuning",
-            "Adjust selected CPU curve point RPM (±200)",
-            lambda d: self._step_curve_point("cpu", d),
+        # Series filter + Point P1..P6 selector pills
+        sel_bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self._curve_ch_btns: dict[str, Gtk.Button] = {}
+        for ch_key, ch_lbl in (("both", "Both"), ("cpu", "CPU"), ("gpu", "GPU")):
+            b = make_button(
+                ch_lbl,
+                lambda _b, ck=ch_key: self._select_curve_channel(ck),
+                css_class="legion-pill",
+            )
+            if ch_key == "both":
+                b.add_css_class("active")
+            self._curve_ch_btns[ch_key] = b
+            sel_bar.append(b)
+
+        sel_spacer = Gtk.Box()
+        sel_spacer.set_hexpand(True)
+        sel_bar.append(sel_spacer)
+
+        self._curve_pt_btns: dict[int, Gtk.Button] = {}
+        for pt_idx in range(6):
+            b = make_button(
+                f"P{pt_idx + 1}",
+                lambda _b, idx=pt_idx: self._select_curve_point_idx(idx),
+                css_class="legion-pill",
+            )
+            if pt_idx == 2:
+                b.add_css_class("active")
+            self._curve_pt_btns[pt_idx] = b
+            sel_bar.append(b)
+        plot_wrap.append(sel_bar)
+
+        self.th_curve_status_lbl = make_label(
+            "Standby — drag points on graph or step below, then enable curve to control fans.",
+            css_classes=("legion-mono-small", "legion-cyan-text"),
+            wrap=True,
         )
-        self.th_gpu_curve_pt = SelectorRow(
-            "GPU Curve Anchor Tuning",
-            "Adjust selected GPU curve point RPM (±200)",
-            lambda d: self._step_curve_point("gpu", d),
+        plot_wrap.append(self.th_curve_status_lbl)
+
+        self.th_sel_temp_row = SelectorRow(
+            "Selected point temperature",
+            "Nudge selected anchor temperature (±2 °C, clamped between neighbors)",
+            lambda d: self._step_selected_curve_point(temp_delta=2 * d, rpm_delta=0),
+        )
+        self.th_sel_rpm_row = SelectorRow(
+            "Selected point fan speed",
+            "Nudge selected anchor speed (±100 RPM, range 1800–5400 RPM)",
+            lambda d: self._step_selected_curve_point(temp_delta=0, rpm_delta=100 * d),
         )
 
         btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
@@ -520,7 +561,7 @@ class LegionMainWindow(Gtk.ApplicationWindow):
             )
         )
 
-        for w in (self.th_curve_toggle, self.th_hyst_row, plot_wrap, self.th_cpu_curve_pt, self.th_gpu_curve_pt, btn_row):
+        for w in (self.th_curve_toggle, self.th_hyst_row, plot_wrap, self.th_sel_temp_row, self.th_sel_rpm_row, btn_row):
             curve_card.append(w)
         right_col.append(curve_card)
 
@@ -983,6 +1024,18 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         self._wake_evt.set()
         self._set_toast("Refreshing hardware telemetry & driver info...")
 
+    def _set_manual_fan(self, slot_idx: int, rpm: int) -> None:
+        fan_index = slot_idx + 1
+        label = "CPU Fan" if slot_idx == 0 else "GPU Fan"
+        if self._snap and len(self._snap.power_fan.fans) > slot_idx:
+            f = self._snap.power_fan.fans[slot_idx]
+            fan_index = f.index
+            label = f.label
+        self._run_async(
+            f"{label} -> {rpm} RPM",
+            lambda: self.client.set_fan_target(fan_index, rpm),
+        )
+
     def _step_all_fans(self, delta: int) -> None:
         if not self._snap or not self._snap.power_fan.fans:
             return
@@ -1008,19 +1061,100 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         nxt = max(0, min(15, cur + delta))
         self._run_async(f"Fan curve hysteresis -> {nxt} °C", lambda: self.client.update_fan_curve(hysteresis_c=nxt))
 
-    def _step_curve_point(self, channel: str, delta: int) -> None:
+    def _select_curve_channel(self, ch_key: str) -> None:
+        self.curve_canvas.set_active_channel(ch_key)
+        for k, btn in self._curve_ch_btns.items():
+            if k == ch_key:
+                btn.add_css_class("active")
+            else:
+                btn.remove_css_class("active")
+        self._sync_selected_curve_controls()
+
+    def _select_curve_point_idx(self, idx: int) -> None:
+        ch = self.curve_canvas.selected_channel
+        if self.curve_canvas.active_channel in ("cpu", "gpu"):
+            ch = self.curve_canvas.active_channel
+        self.curve_canvas.set_selection(ch, idx)
+        self._sync_selected_curve_controls()
+
+    def _on_canvas_selection_changed(self, _channel: str, _idx: int) -> None:
+        self._sync_selected_curve_controls()
+
+    def _sync_selected_curve_controls(self) -> None:
+        on_bat = bool(self._snap and self._snap.system.ac_online is False)
+        sel_ch = self.curve_canvas.selected_channel
+        sel_idx = self.curve_canvas.selected_index
+        sel_pt = self.curve_canvas.get_selected_point()
+
+        for idx, btn in self._curve_pt_btns.items():
+            if idx == sel_idx:
+                btn.add_css_class("active")
+            else:
+                btn.remove_css_class("active")
+
+        if sel_pt is not None:
+            tag = f"{sel_ch.upper()} P{sel_idx + 1}"
+            self.th_sel_temp_row.set_value(
+                f"{sel_pt.temp_c} °C",
+                sensitive=not on_bat,
+                desc=f"Editing {tag} temperature (±2 °C, clamped between neighbors)",
+            )
+            self.th_sel_rpm_row.set_value(
+                f"{sel_pt.rpm:,} RPM",
+                sensitive=not on_bat,
+                desc=f"Editing {tag} fan speed (±100 RPM, range 1800–5400 RPM)",
+            )
+        else:
+            self.th_sel_temp_row.set_value("--", sensitive=False)
+            self.th_sel_rpm_row.set_value("--", sensitive=False)
+
+    def _on_canvas_curve_commit(self, channel: str, points: list[FanCurvePoint]) -> None:
+        payload = [{"temp_c": p.temp_c, "rpm": p.rpm} for p in points]
+        if self._snap is not None:
+            copied = [FanCurvePoint(p.temp_c, p.rpm) for p in points]
+            if channel == "cpu":
+                self._snap.fan_curve.cpu_points = copied
+            else:
+                self._snap.fan_curve.gpu_points = copied
+        self._sync_selected_curve_controls()
+        idx = self.curve_canvas.selected_index
+        pt = points[min(idx, len(points) - 1)]
+        if channel == "cpu":
+            self._run_async(
+                f"CPU curve P{idx + 1} -> {pt.temp_c}°C : {pt.rpm:,} RPM",
+                lambda: self.client.update_fan_curve(cpu_points=payload),
+            )
+        else:
+            self._run_async(
+                f"GPU curve P{idx + 1} -> {pt.temp_c}°C : {pt.rpm:,} RPM",
+                lambda: self.client.update_fan_curve(gpu_points=payload),
+            )
+
+    def _step_selected_curve_point(self, *, temp_delta: int, rpm_delta: int) -> None:
         if not self._snap:
             return
-        pts = self._snap.fan_curve.cpu_points if channel == "cpu" else self._snap.fan_curve.gpu_points
+        channel = self.curve_canvas.selected_channel
+        pts = list(
+            self._snap.fan_curve.cpu_points
+            if channel == "cpu"
+            else self._snap.fan_curve.gpu_points
+        )
         if not pts:
             return
-        idx = min(2, len(pts) - 1)
-        payload = [{"temp_c": p.temp_c, "rpm": p.rpm} for p in pts]
-        payload[idx]["rpm"] = max(1800, min(5400, payload[idx]["rpm"] + 200 * delta))
+        idx = max(0, min(self.curve_canvas.selected_index, len(pts) - 1))
+        min_t = (pts[idx - 1].temp_c + 2) if idx > 0 else 35
+        max_t = (pts[idx + 1].temp_c - 2) if idx < len(pts) - 1 else 100
+        cur = pts[idx]
+        new_t = cur.temp_c if min_t > max_t else max(min_t, min(max_t, cur.temp_c + temp_delta))
+        new_rpm = max(1800, min(5400, cur.rpm + rpm_delta))
+        if new_t == cur.temp_c and new_rpm == cur.rpm:
+            return
+        pts[idx] = FanCurvePoint(temp_c=new_t, rpm=new_rpm)
         if channel == "cpu":
-            self._run_async(f"CPU curve {payload[idx]['temp_c']}°C -> {payload[idx]['rpm']} RPM", lambda: self.client.update_fan_curve(cpu_points=payload))
+            self.curve_canvas.update_data(pts, self._snap.fan_curve.gpu_points, self._snap.power_fan.cpu_temp_c, float(self._snap.gpu.temp_c) if self._snap.gpu.temp_c is not None else None)
         else:
-            self._run_async(f"GPU curve {payload[idx]['temp_c']}°C -> {payload[idx]['rpm']} RPM", lambda: self.client.update_fan_curve(gpu_points=payload))
+            self.curve_canvas.update_data(self._snap.fan_curve.cpu_points, pts, self._snap.power_fan.cpu_temp_c, float(self._snap.gpu.temp_c) if self._snap.gpu.temp_c is not None else None)
+        self._on_canvas_curve_commit(channel, pts)
 
     def _reset_cpu_defaults(self) -> None:
         fallback = {"ppt_pl1_spl": 65, "ppt_pl2_sppt": 85, "ppt_pl3_fppt": 102}
@@ -1468,33 +1602,60 @@ class LegionMainWindow(Gtk.ApplicationWindow):
 
         set_badge(self.th_hyst_badge, f"Hysteresis {fc.hysteresis_c} °C", "ok" if fc.enabled else "neutral")
         self.th_curve_toggle.set_state(fc.enabled, sensitive=not on_bat)
-        self.th_hyst_row.set_value(f"{fc.hysteresis_c} °C")
-        self.curve_canvas.update_data(fc.cpu_points, fc.gpu_points, pf.cpu_temp_c, float(gpu.temp_c) if gpu.temp_c is not None else None)
-        if fc.cpu_points:
-            pt = fc.cpu_points[min(2, len(fc.cpu_points) - 1)]
-            self.th_cpu_curve_pt.set_value(f"{pt.temp_c}°C:{pt.rpm}")
-        if fc.gpu_points:
-            pt = fc.gpu_points[min(2, len(fc.gpu_points) - 1)]
-            self.th_gpu_curve_pt.set_value(f"{pt.temp_c}°C:{pt.rpm}")
+        self.th_hyst_row.set_value(f"{fc.hysteresis_c} °C", sensitive=not on_bat)
+        self.curve_canvas.set_editable(not on_bat)
+        self.curve_canvas.update_data(
+            fc.cpu_points,
+            fc.gpu_points,
+            pf.cpu_temp_c,
+            float(gpu.temp_c) if gpu.temp_c is not None else None,
+        )
+        self._sync_selected_curve_controls()
+        if on_bat:
+            self.th_curve_status_lbl.set_label("Disabled on battery power — connect AC power to run custom fan curve.")
+        elif fc.enabled:
+            ct = snap.last_curve_targets or {}
+            c_tgt = ct.get("cpu_target_rpm")
+            g_tgt = ct.get("gpu_target_rpm")
+            ec_st = ct.get("ec_step")
+            if c_tgt or g_tgt:
+                self.th_curve_status_lbl.set_label(
+                    f"Active — CPU target {c_tgt or 0:,} RPM • GPU target {g_tgt or 0:,} RPM • Hardware step {ec_st or '-'}"
+                )
+            else:
+                self.th_curve_status_lbl.set_label("Active — daemon curve loop controlling fans.")
+        else:
+            self.th_curve_status_lbl.set_label(
+                "Standby — click/drag dots on the graph or step below, then enable curve to control fans."
+            )
 
         # GPU & OC Page
         self.gpu_kpi_temp.update_values(f"{gpu.temp_c or 0} °C", f"{gpu.power_draw_w or 0:.1f} / {gpu.power_limit_w or 115:.0f} W • {gpu.pstate or 'P?'}", (gpu.power_draw_w or 0) / (gpu.power_max_w or 115.0))
         self.gpu_kpi_clk.update_values(f"{gpu.gpu_clock_mhz or 0:,} MHz", f"Mem {gpu.mem_clock_mhz or 0:,} MHz • +{gpu.core_offset_mhz or 0}/+{gpu.mem_offset_mhz or 0}", (gpu.gpu_clock_mhz or 0) / 2500.0)
         self.gpu_kpi_vram.update_values(f"{gpu.mem_used_mb or 0:,} MB", f"{gpu.mem_total_mb or 8192:,} MB Total • Util {gpu.gpu_util_pct or 0}%", (gpu.mem_used_mb or 0) / max(1, gpu.mem_total_mb or 8192))
 
-        pwr_cap_txt = (
-            f"Stock default: {gpu.power_default_w or 50:g} W • "
-            f"Perf/Max: 100–{gpu.power_max_w or 115:g} W • "
-            f"Range: {gpu.power_min_w or 5:g} – {gpu.power_max_w or 115:g} W"
-        )
+        if gpu.power_limit_writable:
+            pwr_cap_txt = (
+                f"Stock default: {gpu.power_default_w or 50:g} W • "
+                f"Perf/Max: 100–{gpu.power_max_w or 115:g} W • "
+                f"Range: {gpu.power_min_w or 5:g} – {gpu.power_max_w or 115:g} W"
+            )
+        else:
+            pwr_cap_txt = (
+                f"Auto-managed by Lenovo Thermal Mode & Dynamic Boost "
+                f"(current ceiling {gpu.power_limit_w or gpu.power_default_w or 50:g} W, max {gpu.power_max_w or 115:g} W)"
+            )
         self.gpu_power_slider.set_value(
             gpu.power_limit_w or gpu.power_default_w,
             min_val=gpu.power_min_w or 5,
             max_val=gpu.power_max_w or 115,
+            sensitive=bool(gpu.driver_version) and gpu.power_limit_writable,
             caption=pwr_cap_txt,
         )
-        self.gpu_core_slider.set_value(gpu.core_offset_mhz or 0, max_val=gpu.max_core_offset_mhz)
-        self.gpu_mem_slider.set_value(gpu.mem_offset_mhz or 0, max_val=gpu.max_mem_offset_mhz)
+        has_nvml = bool(gpu.driver_version)
+        self.gpu_legion_oc_btn.set_sensitive(has_nvml)
+        self.gpu_core_slider.set_value(gpu.core_offset_mhz or 0, max_val=gpu.max_core_offset_mhz, sensitive=has_nvml)
+        self.gpu_mem_slider.set_value(gpu.mem_offset_mhz or 0, max_val=gpu.max_mem_offset_mhz, sensitive=has_nvml)
         cur_mux = (gpu.gpu_working_mode or "hybrid").split()[0]
         with self._lock:
             nv_now = self._nv_status
@@ -1509,9 +1670,24 @@ class LegionMainWindow(Gtk.ApplicationWindow):
             if m == cur_mux:
                 btn.add_css_class("legion" if m == "dgpu" else "active")
             btn.set_sensitive(gpu.ext_module_loaded)
-        self.gpu_wmi_ctgp.set_value(gpu.wmi_ctgp_w, sensitive=gpu.ext_module_loaded and gpu.wmi_ctgp_w is not None)
-        self.gpu_wmi_boost.set_value(gpu.wmi_power_boost_w, sensitive=gpu.ext_module_loaded and gpu.wmi_power_boost_w is not None)
-        self.gpu_wmi_temp.set_value(gpu.wmi_temp_limit_c, sensitive=gpu.ext_module_loaded and gpu.wmi_temp_limit_c is not None)
+
+        wmi_gpu_ok = gpu.ext_module_loaded and gpu.wmi_limits_supported
+        wmi_unavail_txt = "Managed automatically by BIOS Thermal Mode (manual WMI override unsupported on this BIOS)"
+        self.gpu_wmi_ctgp.set_value(
+            gpu.wmi_ctgp_w if wmi_gpu_ok else None,
+            sensitive=wmi_gpu_ok and gpu.wmi_ctgp_w is not None,
+            caption="Default: BIOS Auto (100 W Perf / 115 W Max) • Range: 20 – 115 W" if wmi_gpu_ok else wmi_unavail_txt,
+        )
+        self.gpu_wmi_boost.set_value(
+            gpu.wmi_power_boost_w if wmi_gpu_ok else None,
+            sensitive=wmi_gpu_ok and gpu.wmi_power_boost_w is not None,
+            caption="Default: BIOS Auto (15–25 W) • Range: 0 – 25 W" if wmi_gpu_ok else wmi_unavail_txt,
+        )
+        self.gpu_wmi_temp.set_value(
+            gpu.wmi_temp_limit_c if wmi_gpu_ok else None,
+            sensitive=wmi_gpu_ok and gpu.wmi_temp_limit_c is not None,
+            caption="Stock default: 87 °C • Range: 75 – 87 °C" if wmi_gpu_ok else wmi_unavail_txt,
+        )
 
         # Display & HDR Page
         if disp:
@@ -1575,8 +1751,34 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         self.sys_fn_row.set_state(sys_st.fn_lock)
         self.sys_cam_row.set_state(sys_st.camera_power)
         self.sys_kbd_row.set_value(f"{sys_st.kbd_backlight or 0} / {sys_st.kbd_backlight_max or 2}")
-        self.sys_winkey_row.set_state(sys_st.win_key_lock, sensitive=pf.ext_module_loaded)
-        self.sys_tp_row.set_state(sys_st.touchpad_lock, sensitive=pf.ext_module_loaded)
+        if not pf.ext_module_loaded:
+            self.sys_winkey_row.set_state(None, sensitive=False)
+            self.sys_tp_row.set_state(None, sensitive=False)
+        else:
+            if sys_st.win_key_lock_supported:
+                self.sys_winkey_row.set_state(
+                    bool(sys_st.win_key_lock),
+                    sensitive=True,
+                    desc="Disable Super/Win key during fullscreen gaming",
+                )
+            else:
+                self.sys_winkey_row.set_state(
+                    False,
+                    sensitive=False,
+                    desc="Not supported by this BIOS (WMI IsSupportDisableWinKey = 0)",
+                )
+            if sys_st.touchpad_lock_supported:
+                self.sys_tp_row.set_state(
+                    bool(sys_st.touchpad_lock),
+                    sensitive=True,
+                    desc="Disable built-in touchpad",
+                )
+            else:
+                self.sys_tp_row.set_state(
+                    False,
+                    sensitive=False,
+                    desc="Not supported by this BIOS (WMI IsSupportDisableTP = 0)",
+                )
         self.sys_flip_row.set_state(sys_st.flip_to_start, sensitive=pf.ext_module_loaded)
 
         return False

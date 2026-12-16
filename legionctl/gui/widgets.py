@@ -452,16 +452,47 @@ class FanSpeedControlRow(Gtk.Box):
 
 
 class FanCurveCanvas(Gtk.Box):
-    """Cairo plot of piecewise-linear CPU (cyan) and GPU (crimson) fan curves."""
+    """Interactive Cairo plot of piecewise-linear CPU (cyan) and GPU (crimson) fan curves.
 
-    def __init__(self) -> None:
+    Supports clicking to select any CPU/GPU anchor point and dragging points directly
+    across temperature (X) and RPM (Y) in both Gtk.DrawingArea and pycairo Gtk.Picture modes.
+    """
+
+    PAD_L = 44.0
+    PAD_R = 18.0
+    PAD_T = 22.0
+    PAD_B = 26.0
+    T_MIN = 35.0
+    T_MAX = 100.0
+    R_MIN = 1500.0
+    R_MAX = 5600.0
+
+    def __init__(
+        self,
+        *,
+        on_curve_commit: Callable[[str, list[FanCurvePoint]], None] | None = None,
+        on_selection_changed: Callable[[str, int], None] | None = None,
+    ) -> None:
         super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
         self.set_size_request(-1, 210)
         self.set_hexpand(True)
+        self._on_curve_commit = on_curve_commit
+        self._on_selection_changed = on_selection_changed
+
         self._cpu_points: list[FanCurvePoint] = []
         self._gpu_points: list[FanCurvePoint] = []
         self._cpu_temp: float | None = None
         self._gpu_temp: float | None = None
+
+        self._active_channel: str = "both"  # "both" | "cpu" | "gpu"
+        self._selected_channel: str = "cpu"
+        self._selected_idx: int = 2
+        self._hover_node: tuple[str, int] | None = None
+        self._dragging: bool = False
+        self._drag_moved: bool = False
+        self._drag_start_xy: tuple[float, float] = (0.0, 0.0)
+        self._editable: bool = True
+        self._last_surf_size: tuple[int, int] = (520, 210)
 
         self._drawing_area: Gtk.DrawingArea | None = None
         self._picture: Gtk.Picture | None = None
@@ -471,9 +502,10 @@ class FanCurveCanvas(Gtk.Box):
             area = Gtk.DrawingArea()
             area.set_content_height(210)
             area.set_hexpand(True)
-            area.set_draw_func(lambda _a, cr, w, h: self._draw_to_cairo(cr, w, h))
+            area.set_draw_func(lambda _a, cr, w, h: self._on_area_draw(cr, w, h))
             self._drawing_area = area
             self.append(area)
+            self._attach_controllers(area)
         elif _HAS_PYCAIRO and cairo is not None:
             pic = Gtk.Picture()
             pic.set_hexpand(True)
@@ -483,10 +515,11 @@ class FanCurveCanvas(Gtk.Box):
                 pic.set_content_fit(Gtk.ContentFit.FILL)
             self._picture = pic
             self.append(pic)
+            self._attach_controllers(pic)
             self._render_surface_texture()
         else:
             lbl = make_label(
-                "Fan curve preview ready (install python3-gi-cairo for live vector plot).",
+                "Fan curve preview ready (install python3-gi-cairo or python3-cairo for live plot).",
                 css_classes=("legion-mono-small",),
                 wrap=True,
                 xalign=0.5,
@@ -496,11 +529,233 @@ class FanCurveCanvas(Gtk.Box):
             self._fallback_lbl = lbl
             self.append(lbl)
 
+    @property
+    def selected_channel(self) -> str:
+        return self._selected_channel
+
+    @property
+    def selected_index(self) -> int:
+        return self._selected_idx
+
+    @property
+    def active_channel(self) -> str:
+        return self._active_channel
+
+    def set_editable(self, editable: bool) -> None:
+        self._editable = bool(editable)
+
+    def set_active_channel(self, channel: str) -> None:
+        if channel in ("both", "cpu", "gpu"):
+            self._active_channel = channel
+            if channel in ("cpu", "gpu") and self._selected_channel != channel:
+                pts = self._points_for(channel)
+                self._selected_channel = channel
+                self._selected_idx = min(self._selected_idx, max(0, len(pts) - 1))
+                if self._on_selection_changed:
+                    self._on_selection_changed(self._selected_channel, self._selected_idx)
+            self._redraw()
+
+    def set_selection(self, channel: str, index: int) -> None:
+        if channel not in ("cpu", "gpu"):
+            return
+        pts = self._points_for(channel)
+        self._selected_channel = channel
+        self._selected_idx = max(0, min(index, max(0, len(pts) - 1)))
+        self._redraw()
+        if self._on_selection_changed:
+            self._on_selection_changed(self._selected_channel, self._selected_idx)
+
+    def get_selected_point(self) -> FanCurvePoint | None:
+        pts = self._points_for(self._selected_channel)
+        if not pts:
+            return None
+        idx = max(0, min(self._selected_idx, len(pts) - 1))
+        return pts[idx]
+
+    def _points_for(self, channel: str) -> list[FanCurvePoint]:
+        return self._cpu_points if channel == "cpu" else self._gpu_points
+
+    def _interactive_widget(self) -> Gtk.Widget:
+        if self._drawing_area is not None:
+            return self._drawing_area
+        if self._picture is not None:
+            return self._picture
+        return self
+
+    def _attach_controllers(self, target: Gtk.Widget) -> None:
+        drag = Gtk.GestureDrag()
+        drag.set_button(1)
+        drag.connect("drag-begin", self._on_drag_begin)
+        drag.connect("drag-update", self._on_drag_update)
+        drag.connect("drag-end", self._on_drag_end)
+        target.add_controller(drag)
+
+        motion = Gtk.EventControllerMotion()
+        motion.connect("motion", self._on_motion)
+        motion.connect("leave", self._on_leave)
+        target.add_controller(motion)
+
+    def _widget_to_surface_xy(self, wx: float, wy: float) -> tuple[float, float, int, int]:
+        sw, sh = self._last_surf_size
+        target = self._interactive_widget()
+        aw = float(target.get_width() or sw)
+        ah = float(target.get_height() or sh)
+        sx = wx * (sw / aw) if aw > 0 else wx
+        sy = wy * (sh / ah) if ah > 0 else wy
+        return sx, sy, sw, sh
+
+    @classmethod
+    def _point_to_xy(cls, temp_c: float, rpm: float, width: int, height: int) -> tuple[float, float]:
+        plot_w = max(40.0, width - cls.PAD_L - cls.PAD_R)
+        plot_h = max(40.0, height - cls.PAD_T - cls.PAD_B)
+        tx_ratio = max(0.0, min(1.0, (temp_c - cls.T_MIN) / (cls.T_MAX - cls.T_MIN)))
+        ry_ratio = max(0.0, min(1.0, (rpm - cls.R_MIN) / (cls.R_MAX - cls.R_MIN)))
+        return cls.PAD_L + tx_ratio * plot_w, cls.PAD_T + plot_h - ry_ratio * plot_h
+
+    @classmethod
+    def _xy_to_point(cls, sx: float, sy: float, width: int, height: int) -> tuple[int, int]:
+        plot_w = max(40.0, width - cls.PAD_L - cls.PAD_R)
+        plot_h = max(40.0, height - cls.PAD_T - cls.PAD_B)
+        tx_ratio = max(0.0, min(1.0, (sx - cls.PAD_L) / plot_w))
+        ry_ratio = max(0.0, min(1.0, (cls.PAD_T + plot_h - sy) / plot_h))
+        temp_c = int(round(cls.T_MIN + tx_ratio * (cls.T_MAX - cls.T_MIN)))
+        raw_rpm = cls.R_MIN + ry_ratio * (cls.R_MAX - cls.R_MIN)
+        rpm = max(1800, min(5400, int(round(raw_rpm / 50.0) * 50)))
+        return temp_c, rpm
+
+    def _hit_test(self, wx: float, wy: float, max_dist: float = 28.0) -> tuple[str, int] | None:
+        sx, sy, sw, sh = self._widget_to_surface_xy(wx, wy)
+        if self._active_channel == "cpu":
+            channels = ["cpu"]
+        elif self._active_channel == "gpu":
+            channels = ["gpu"]
+        else:
+            other = "gpu" if self._selected_channel == "cpu" else "cpu"
+            channels = [self._selected_channel, other]
+
+        best: tuple[str, int] | None = None
+        best_d2 = max_dist * max_dist
+        for ch in channels:
+            pts = self._points_for(ch)
+            for idx, pt in enumerate(pts):
+                px, py = self._point_to_xy(pt.temp_c, pt.rpm, sw, sh)
+                d2 = (sx - px) ** 2 + (sy - py) ** 2
+                # Slight preference (< 1.5 px) for first channel on overlapping nodes
+                if d2 < best_d2 - (2.0 if best is not None and best[0] != ch else 0.0):
+                    best_d2 = d2
+                    best = (ch, idx)
+        return best
+
+    def _set_cursor_name(self, name: str | None) -> None:
+        target = self._interactive_widget()
+        try:
+            target.set_cursor_from_name(name)
+        except Exception:
+            pass
+
+    def _on_motion(self, _ctrl: Gtk.EventControllerMotion, x: float, y: float) -> None:
+        if self._dragging:
+            return
+        hit = self._hit_test(x, y, max_dist=22.0)
+        if hit != self._hover_node:
+            self._hover_node = hit
+            self._set_cursor_name("grab" if (hit and self._editable) else None)
+            self._redraw()
+
+    def _on_leave(self, _ctrl: Gtk.EventControllerMotion) -> None:
+        if not self._dragging and self._hover_node is not None:
+            self._hover_node = None
+            self._set_cursor_name(None)
+            self._redraw()
+
+    def _on_drag_begin(self, _gesture: Gtk.GestureDrag, start_x: float, start_y: float) -> None:
+        hit = self._hit_test(start_x, start_y, max_dist=32.0)
+        if hit is None:
+            self._dragging = False
+            self._drag_moved = False
+            return
+        ch, idx = hit
+        self._selected_channel = ch
+        self._selected_idx = idx
+        self._drag_start_xy = (start_x, start_y)
+        self._dragging = self._editable
+        self._drag_moved = False
+        if self._editable:
+            self._set_cursor_name("grabbing")
+        self._redraw()
+        if self._on_selection_changed:
+            self._on_selection_changed(ch, idx)
+
+    def _apply_drag_offset(self, offset_x: float, offset_y: float) -> bool:
+        if not self._dragging or not self._editable:
+            return False
+        pts = self._points_for(self._selected_channel)
+        if not pts or not (0 <= self._selected_idx < len(pts)):
+            return False
+        wx = self._drag_start_xy[0] + offset_x
+        wy = self._drag_start_xy[1] + offset_y
+        sx, sy, sw, sh = self._widget_to_surface_xy(wx, wy)
+        raw_t, raw_rpm = self._xy_to_point(sx, sy, sw, sh)
+
+        idx = self._selected_idx
+        min_t = (pts[idx - 1].temp_c + 2) if idx > 0 else 35
+        max_t = (pts[idx + 1].temp_c - 2) if idx < len(pts) - 1 else 100
+        if min_t > max_t:
+            clamped_t = pts[idx].temp_c
+        else:
+            clamped_t = max(min_t, min(max_t, raw_t))
+
+        new_pt = FanCurvePoint(temp_c=clamped_t, rpm=raw_rpm)
+        if new_pt.temp_c == pts[idx].temp_c and new_pt.rpm == pts[idx].rpm:
+            return False
+        pts[idx] = new_pt
+        return True
+
+    def _on_drag_update(self, _gesture: Gtk.GestureDrag, offset_x: float, offset_y: float) -> None:
+        if not self._dragging or not self._editable:
+            return
+        if not self._drag_moved and abs(offset_x) < 2.0 and abs(offset_y) < 2.0:
+            return
+        self._drag_moved = True
+        if self._apply_drag_offset(offset_x, offset_y):
+            self._redraw()
+            if self._on_selection_changed:
+                self._on_selection_changed(self._selected_channel, self._selected_idx)
+
+    def _on_drag_end(self, _gesture: Gtk.GestureDrag, offset_x: float, offset_y: float) -> None:
+        if not self._dragging:
+            return
+        if self._drag_moved:
+            self._apply_drag_offset(offset_x, offset_y)
+        was_moved = self._drag_moved
+        self._dragging = False
+        self._drag_moved = False
+        self._set_cursor_name("grab" if self._hover_node else None)
+        self._redraw()
+        if was_moved and self._on_curve_commit:
+            pts = list(self._points_for(self._selected_channel))
+            self._on_curve_commit(self._selected_channel, pts)
+
+    def _on_area_draw(self, cr: Any, w: int, h: int) -> None:
+        self._last_surf_size = (max(1, int(w)), max(1, int(h)))
+        self._draw_to_cairo(cr, w, h)
+
+    def _redraw(self) -> None:
+        if self._drawing_area is not None:
+            self._drawing_area.queue_draw()
+        elif self._picture is not None:
+            self._render_surface_texture()
+        elif self._fallback_lbl is not None:
+            self._update_fallback_text()
+
     def _render_surface_texture(self) -> None:
         if self._picture is None or cairo is None:
             return
-        w = max(520, int(self.get_width() or 520))
-        h = 210
+        w = max(520, int(self._picture.get_width() or self.get_width() or 520))
+        h = int(self._picture.get_height() or 210)
+        if h < 160:
+            h = 210
+        self._last_surf_size = (w, h)
         surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
         cr = cairo.Context(surf)
         self._draw_to_cairo(cr, w, h)
@@ -529,32 +784,27 @@ class FanCurveCanvas(Gtk.Box):
         cpu_temp: float | None = None,
         gpu_temp: float | None = None,
     ) -> None:
-        self._cpu_points = list(cpu_points)
-        self._gpu_points = list(gpu_points)
         self._cpu_temp = cpu_temp
         self._gpu_temp = gpu_temp
-        if self._drawing_area is not None:
-            self._drawing_area.queue_draw()
-        elif self._picture is not None:
-            self._render_surface_texture()
-        elif self._fallback_lbl is not None:
-            self._update_fallback_text()
+        # Do not clobber user's in-progress drag from background telemetry poll
+        if not self._dragging:
+            self._cpu_points = [FanCurvePoint(p.temp_c, p.rpm) for p in cpu_points]
+            self._gpu_points = [FanCurvePoint(p.temp_c, p.rpm) for p in gpu_points]
+            pts = self._points_for(self._selected_channel)
+            if pts:
+                self._selected_idx = max(0, min(self._selected_idx, len(pts) - 1))
+        self._redraw()
 
     def _draw_to_cairo(self, cr: Any, width: int, height: int) -> None:
-        pad_l, pad_r, pad_t, pad_b = 44.0, 18.0, 16.0, 26.0
+        pad_l, pad_r, pad_t, pad_b = self.PAD_L, self.PAD_R, self.PAD_T, self.PAD_B
         plot_w = max(40.0, width - pad_l - pad_r)
         plot_h = max(40.0, height - pad_t - pad_b)
 
-        t_min, t_max = 35.0, 100.0
-        r_min, r_max = 1500.0, 5600.0
-
         def tx(temp_c: float) -> float:
-            ratio = max(0.0, min(1.0, (temp_c - t_min) / (t_max - t_min)))
-            return pad_l + ratio * plot_w
+            return self._point_to_xy(temp_c, self.R_MIN, width, height)[0]
 
         def ry(rpm: float) -> float:
-            ratio = max(0.0, min(1.0, (rpm - r_min) / (r_max - r_min)))
-            return pad_t + plot_h - ratio * plot_h
+            return self._point_to_xy(self.T_MIN, rpm, width, height)[1]
 
         # Background
         cr.set_source_rgb(13 / 255, 17 / 255, 24 / 255)
@@ -585,11 +835,14 @@ class FanCurveCanvas(Gtk.Box):
             cr.move_to(x - 10, height - 6)
             cr.show_text(f"{temp_tick}°C")
 
-        def draw_series(pts: list[FanCurvePoint], rgb: tuple[float, float, float]) -> None:
+        def draw_series(ch: str, pts: list[FanCurvePoint], rgb: tuple[float, float, float]) -> None:
             if not pts:
                 return
+            dimmed = self._active_channel not in ("both", ch)
+            alpha_scale = 0.35 if dimmed else 1.0
+
             # Translucent area fill underneath curve
-            cr.set_source_rgba(rgb[0], rgb[1], rgb[2], 0.12)
+            cr.set_source_rgba(rgb[0], rgb[1], rgb[2], 0.12 * alpha_scale)
             base_y = pad_t + plot_h
             for idx, pt in enumerate(pts):
                 px, py = tx(pt.temp_c), ry(pt.rpm)
@@ -602,8 +855,8 @@ class FanCurveCanvas(Gtk.Box):
             cr.close_path()
             cr.fill()
 
-            cr.set_source_rgb(*rgb)
-            cr.set_line_width(2.2)
+            cr.set_source_rgba(rgb[0], rgb[1], rgb[2], alpha_scale)
+            cr.set_line_width(2.4 if not dimmed else 1.5)
             for idx, pt in enumerate(pts):
                 px, py = tx(pt.temp_c), ry(pt.rpm)
                 if idx == 0:
@@ -612,18 +865,37 @@ class FanCurveCanvas(Gtk.Box):
                     cr.line_to(px, py)
             cr.stroke()
 
-            for pt in pts:
+            for idx, pt in enumerate(pts):
                 px, py = tx(pt.temp_c), ry(pt.rpm)
-                cr.set_source_rgb(*rgb)
-                cr.arc(px, py, 4.0, 0, 6.2831853)
+                is_sel = (self._selected_channel == ch and self._selected_idx == idx)
+                is_hov = (self._hover_node == (ch, idx))
+
+                if is_sel or is_hov:
+                    cr.set_source_rgba(rgb[0], rgb[1], rgb[2], 0.28 if is_sel else 0.18)
+                    cr.arc(px, py, 9.5 if is_sel else 8.0, 0, 6.2831853)
+                    cr.fill()
+
+                radius = 5.6 if is_sel else (5.0 if is_hov else 4.4)
+                cr.set_source_rgba(rgb[0], rgb[1], rgb[2], alpha_scale)
+                cr.arc(px, py, radius, 0, 6.2831853)
                 cr.fill()
-                cr.set_source_rgb(11 / 255, 14 / 255, 19 / 255)
-                cr.set_line_width(1.5)
-                cr.arc(px, py, 4.0, 0, 6.2831853)
+
+                if is_sel:
+                    cr.set_source_rgb(248 / 255, 250 / 255, 252 / 255)
+                    cr.set_line_width(1.8)
+                else:
+                    cr.set_source_rgb(11 / 255, 14 / 255, 19 / 255)
+                    cr.set_line_width(1.5)
+                cr.arc(px, py, radius, 0, 6.2831853)
                 cr.stroke()
 
-        draw_series(self._gpu_points, (225 / 255, 29 / 255, 72 / 255))
-        draw_series(self._cpu_points, (34 / 255, 211 / 255, 238 / 255))
+        # Draw unselected channel first so selected channel's handles sit cleanly on top
+        if self._selected_channel == "gpu":
+            draw_series("cpu", self._cpu_points, (34 / 255, 211 / 255, 238 / 255))
+            draw_series("gpu", self._gpu_points, (225 / 255, 29 / 255, 72 / 255))
+        else:
+            draw_series("gpu", self._gpu_points, (225 / 255, 29 / 255, 72 / 255))
+            draw_series("cpu", self._cpu_points, (34 / 255, 211 / 255, 238 / 255))
 
         # Live temperature vertical crosshairs & top labels
         if self._cpu_temp is not None:
@@ -635,7 +907,7 @@ class FanCurveCanvas(Gtk.Box):
             cr.line_to(cx, pad_t + plot_h)
             cr.stroke()
             cr.set_dash([])
-            cr.move_to(min(pad_l + plot_w - 42, cx + 4), pad_t + 10)
+            cr.move_to(min(pad_l + plot_w - 52, cx + 4), pad_t + 12)
             cr.show_text(f"CPU {self._cpu_temp:.0f}°C")
         if self._gpu_temp is not None:
             gx = tx(self._gpu_temp)
@@ -646,21 +918,33 @@ class FanCurveCanvas(Gtk.Box):
             cr.line_to(gx, pad_t + plot_h)
             cr.stroke()
             cr.set_dash([])
-            cr.move_to(min(pad_l + plot_w - 42, gx + 4), pad_t + 22)
+            cr.move_to(min(pad_l + plot_w - 52, gx + 4), pad_t + 24)
             cr.show_text(f"GPU {self._gpu_temp:.0f}°C")
 
-        # Inline plot legend (top-left)
+        # Top header strip: Legend (left) + Selected point readout (right)
         cr.set_font_size(10)
         cr.set_source_rgb(34 / 255, 211 / 255, 238 / 255)
-        cr.arc(pad_l + 8, pad_t + 8, 3.5, 0, 6.2831853)
+        cr.arc(pad_l + 6, 10, 3.5, 0, 6.2831853)
         cr.fill()
         cr.set_source_rgb(148 / 255, 163 / 255, 184 / 255)
-        cr.move_to(pad_l + 16, pad_t + 11)
+        cr.move_to(pad_l + 14, 13)
         cr.show_text("CPU")
 
         cr.set_source_rgb(225 / 255, 29 / 255, 72 / 255)
-        cr.arc(pad_l + 52, pad_t + 8, 3.5, 0, 6.2831853)
+        cr.arc(pad_l + 48, 10, 3.5, 0, 6.2831853)
         cr.fill()
         cr.set_source_rgb(148 / 255, 163 / 255, 184 / 255)
-        cr.move_to(pad_l + 60, pad_t + 11)
-        cr.show_text("GPU")
+        cr.move_to(pad_l + 56, 13)
+        cr.show_text("GPU  •  Click or drag any dot")
+
+        sel_pt = self.get_selected_point()
+        if sel_pt is not None:
+            ch_lbl = self._selected_channel.upper()
+            info_txt = f"{ch_lbl} P{self._selected_idx + 1}: {sel_pt.temp_c}°C → {sel_pt.rpm:,} RPM"
+            if self._selected_channel == "cpu":
+                cr.set_source_rgb(34 / 255, 211 / 255, 238 / 255)
+            else:
+                cr.set_source_rgb(251 / 255, 113 / 255, 133 / 255)
+            ext = cr.text_extents(info_txt)
+            cr.move_to(max(pad_l + 190, width - pad_r - ext.width), 13)
+            cr.show_text(info_txt)
