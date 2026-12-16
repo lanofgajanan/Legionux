@@ -188,9 +188,11 @@ class SystemController:
         target = 1 if enabled else 0
         try:
             write_text(ext / attr, str(target))
-        except OSError as exc:
-            if exc.errno == 95:  # EOPNOTSUPP
-                raise HardwareUnsupportedError(f"'{attr}' is not supported by this BIOS firmware.") from exc
+        except (OSError, RuntimeError) as exc:
+            if getattr(exc, "errno", None) == 95 or "not supported" in str(exc).lower():
+                raise HardwareUnsupportedError(
+                    f"'{attr}' is not supported by this BIOS firmware (write rejected)."
+                ) from exc
             raise
         rb = read_int(ext / attr)
         if rb is not None and rb != target:
