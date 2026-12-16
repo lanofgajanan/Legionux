@@ -9,7 +9,9 @@ from pathlib import Path
 from typing import Any
 
 
-# Factory-safe limits extracted from Legion Space 2_parameters.json on this laptop
+# Factory-safe OC presets & limits extracted from Legion Space SEOverClock/2_parameters.json
+DEFAULT_GPU_OC_CORE_MHZ = 150
+DEFAULT_GPU_OC_MEM_MHZ = 300
 DEFAULT_GPU_OC_MAX_CORE_MHZ = 200
 DEFAULT_GPU_OC_MAX_MEM_MHZ = 400
 DEFAULT_FAN_MIN_RPM = 1800

@@ -246,6 +246,7 @@ class SliderRow(Gtk.Box):
         min_val: float | None = None,
         max_val: float | None = None,
         sensitive: bool = True,
+        caption: str | None = None,
     ) -> None:
         self._syncing = True
         try:
@@ -254,6 +255,8 @@ class SliderRow(Gtk.Box):
             if max_val is not None:
                 self.adj.set_upper(max_val)
             self.scale.set_sensitive(sensitive)
+            if caption is not None:
+                self.caption_lbl.set_label(caption)
             if val is not None:
                 self.adj.set_value(val)
                 self.val_lbl.set_label(self._format_val(val))

@@ -16,7 +16,12 @@ from gi.repository import Gdk, GLib, Gtk  # type: ignore
 
 from legionctl import __version__
 from legionctl.client import LegionClient
-from legionctl.config import FanCurveConfig, FanCurvePoint
+from legionctl.config import (
+    DEFAULT_GPU_OC_CORE_MHZ,
+    DEFAULT_GPU_OC_MEM_MHZ,
+    FanCurveConfig,
+    FanCurvePoint,
+)
 from legionctl.core.nvidia_driver import NvidiaDriverStatus
 from legionctl.core.telemetry import SystemSnapshot
 from legionctl.gui.theme import LEGION_DARK_CSS
@@ -54,6 +59,8 @@ THERMAL_MODES = (
 
 
 class LegionMainWindow(Gtk.ApplicationWindow):
+    CLK_CAP_PRESETS = (None, 1500, 1800, 2100)
+
     def __init__(self, app: Gtk.Application) -> None:
         super().__init__(application=app, title="LegionCtl — Hardware Control")
         self.set_default_size(1280, 800)
@@ -327,22 +334,22 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         left_card, _ = make_card("Cooling & fan quick controls", "Direct fan steppers, max speed, and custom curve daemon")
         self.ov_fan_quick = SelectorRow(
             "Quick fan target",
-            "Step both fans in 200 RPM increments (Custom mode)",
+            "Default: Auto (1800–5400 RPM) • Step ±200 RPM (Custom mode)",
             self._step_all_fans,
         )
         self.ov_fullspeed_row = ToggleRow(
             "Fan full speed",
-            "Lock both fans to maximum RPM for heavy sustained loads",
+            "Default: OFF • Lock both fans to max 5400 RPM for sustained loads",
             lambda en: self._run_async(f"Fan Full Speed -> {'ON' if en else 'OFF'}", lambda: self.client.set_fan_full_speed(en)),
         )
         self.ov_curve_row = ToggleRow(
             "Custom fan curve",
-            "Piecewise-linear CPU and GPU curve with cooling hysteresis",
+            "Default: OFF • Piecewise-linear CPU & GPU curve (3 °C hysteresis)",
             lambda en: self._run_async(f"Custom Fan Curve -> {'ON' if en else 'OFF'}", lambda: self.client.update_fan_curve(enabled=en)),
         )
         self.ov_bat_row = SelectorRow(
             "Battery charge mode",
-            "Conservation, Normal, or Rapid Charge profile",
+            "Default: Normal (100%) • Conservation (~80%) • Rapid Charge",
             self._cycle_battery_mode,
         )
         for w in (self.ov_fan_quick, self.ov_fullspeed_row, self.ov_curve_row, self.ov_bat_row):
@@ -351,17 +358,17 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         right_card, _ = make_card("Display & GPU quick controls", "Wayland display settings and GPU clock offsets")
         self.ov_hdr_row = ToggleRow(
             "Display HDR (BT2100)",
-            "Apply BT2100 color-mode via GNOME Mutter (no root)",
+            "Default: OFF (SDR) • Apply BT2100 color-mode via GNOME Mutter (no root)",
             lambda en: self._run_async(f"Display HDR -> {'ON' if en else 'OFF'}", lambda: self.client.set_hdr(en)),
         )
         self.ov_hz_row = SelectorRow(
             "Panel Refresh Rate",
-            "Cycle built-in display refresh rates",
+            "Default: 165 Hz • Power-saver: 60 Hz",
             self._cycle_refresh_rate,
         )
         self.ov_oc_row = SelectorRow(
             "GPU Clock Offsets",
-            "Active NVML VF curve offsets (step Core ±15 MHz)",
+            f"Stock: +0/+0 MHz • Legion OC default: +{DEFAULT_GPU_OC_CORE_MHZ}/+{DEFAULT_GPU_OC_MEM_MHZ} MHz (step Core ±15)",
             self._step_quick_gpu_oc,
         )
         self.ov_reset_oc_btn = make_button(
@@ -414,7 +421,7 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         ec_row.add_css_class("legion-row")
         ec_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         ec_hdr.append(make_label("Hardware fan table level", css_classes=("legion-row-title",), hexpand=True))
-        self.th_ec_lbl = make_label("Default Ramp (1..10)", css_classes=("legion-mono-small",))
+        self.th_ec_lbl = make_label("Default ramp: 1..10 (1800–5400 RPM)", css_classes=("legion-mono-small",))
         ec_hdr.append(self.th_ec_lbl)
         ec_row.append(ec_hdr)
 
@@ -436,19 +443,28 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         left_col.append(fan_card)
 
         # CPU Power Limits
-        cpu_card, _ = make_card("CPU power limits", "Sustained and boost package power caps (AC required)")
+        self.th_cpu_reset_btn = make_button(
+            "Reset Defaults",
+            lambda _b: self._reset_cpu_defaults(),
+            variant="secondary",
+        )
+        cpu_card, _ = make_card(
+            "CPU power limits",
+            "Sustained and boost package power caps (AC required)",
+            self.th_cpu_reset_btn,
+        )
         self.th_pl1 = SliderRow(
-            "Sustained limit (PL1)", 15, 115, 5, "W", "15 – 115 W",
+            "Sustained limit (PL1)", 40, 95, 1, "W", "BIOS default: 65 W • Range: 40 – 95 W",
             lambda w: self._run_async(f"CPU PL1 -> {w} W", lambda: self.client.set_cpu_pl("ppt_pl1_spl", w)),
             accent="cyan",
         )
         self.th_pl2 = SliderRow(
-            "Short boost limit (PL2)", 15, 135, 5, "W", "15 – 135 W",
+            "Short boost limit (PL2)", 45, 100, 1, "W", "BIOS default: 85 W • Range: 45 – 100 W",
             lambda w: self._run_async(f"CPU PL2 -> {w} W", lambda: self.client.set_cpu_pl("ppt_pl2_sppt", w)),
             accent="emerald",
         )
         self.th_pl3 = SliderRow(
-            "Peak boost limit (PL3)", 15, 150, 5, "W", "15 – 150 W",
+            "Peak boost limit (PL3)", 55, 125, 1, "W", "BIOS default: 102 W • Range: 55 – 125 W",
             lambda w: self._run_async(f"CPU PL3 -> {w} W", lambda: self.client.set_cpu_pl("ppt_pl3_fppt", w)),
             accent="crimson",
         )
@@ -468,7 +484,7 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         )
         self.th_hyst_row = SelectorRow(
             "Cooling hysteresis",
-            "Temperature drop required before stepping fans down",
+            "Default: 3 °C • Temperature drop required before stepping fans down",
             self._step_hysteresis,
         )
 
@@ -543,25 +559,41 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         cols = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
         cols.set_homogeneous(True)
 
+        oc_hdr_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.gpu_legion_oc_btn = make_button(
+            f"Legion OC (+{DEFAULT_GPU_OC_CORE_MHZ}/+{DEFAULT_GPU_OC_MEM_MHZ})",
+            lambda _b: self._run_async(
+                f"Applied Legion Space OC (+{DEFAULT_GPU_OC_CORE_MHZ}/+{DEFAULT_GPU_OC_MEM_MHZ} MHz)",
+                lambda: self.client.set_gpu_oc(
+                    core_mhz=DEFAULT_GPU_OC_CORE_MHZ,
+                    mem_mhz=DEFAULT_GPU_OC_MEM_MHZ,
+                ),
+            ),
+            variant="secondary",
+        )
         reset_btn = make_button(
             "Reset OC to 0",
             lambda _b: self._run_async("GPU Overclock reset to 0", self.client.reset_gpu_oc),
             variant="danger",
         )
-        oc_card, _ = make_card("Power & clock offsets", "Wayland-native NVML power cap and frequency offsets", reset_btn)
+        oc_hdr_btns.append(self.gpu_legion_oc_btn)
+        oc_hdr_btns.append(reset_btn)
+        oc_card, _ = make_card("Power & clock offsets", "Wayland-native NVML power cap and frequency offsets", oc_hdr_btns)
         self.gpu_power_slider = SliderRow(
-            "GPU Power Limit (5..115 W)", 5, 115, 5, "W", "NVML nvmlDeviceSetPowerManagementLimit",
+            "GPU Power Limit (5..115 W)", 5, 115, 5, "W", "Stock default: 50 W • Perf/Max: 100–115 W • Range: 5 – 115 W",
             lambda w: self._run_async(f"GPU Power Limit -> {w} W", lambda: self.client.set_gpu_power(w)),
             accent="emerald",
         )
         self.gpu_core_slider = SliderRow(
-            "GPU Core Clock Offset (0..+200 MHz)", 0, 200, 15, "MHz", "nvmlDeviceSetGpcClkVfOffset",
+            "GPU Core Clock Offset (0..+200 MHz)", 0, 200, 10, "MHz",
+            f"Stock: +0 MHz • Legion Space OC default: +{DEFAULT_GPU_OC_CORE_MHZ} MHz • Max: +200 MHz (Stock boost: 3090 MHz)",
             lambda m: self._run_async(f"GPU Core OC -> +{m} MHz", lambda: self.client.set_gpu_oc(core_mhz=m)),
             accent="violet",
             prefix="+",
         )
         self.gpu_mem_slider = SliderRow(
-            "GPU Memory Clock Offset (0..+400 MHz)", 0, 400, 25, "MHz", "nvmlDeviceSetMemClkVfOffset",
+            "GPU Memory Clock Offset (0..+400 MHz)", 0, 400, 25, "MHz",
+            f"Stock: +0 MHz • Legion Space OC default: +{DEFAULT_GPU_OC_MEM_MHZ} MHz • Max: +400 MHz (Stock mem: 12001 MHz)",
             lambda m: self._run_async(f"GPU Mem OC -> +{m} MHz", lambda: self.client.set_gpu_oc(mem_mhz=m)),
             accent="cyan",
             prefix="+",
@@ -570,7 +602,7 @@ class LegionMainWindow(Gtk.ApplicationWindow):
             oc_card.append(w)
 
         right_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
-        mux_card, _ = make_card("Graphics MUX & power caps", "Hardware MUX routing and board power limits")
+        mux_card, _ = make_card("Graphics MUX & power caps", "Default: Hybrid (BIOS MUX) • Ubuntu PRIME: on-demand")
         self.gpu_mode_summary_lbl = make_label(
             "BIOS MUX: -- • Ubuntu PRIME: --",
             css_classes=("legion-mono-small", "legion-cyan-text"),
@@ -590,17 +622,17 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         mux_card.append(mux_pills)
 
         self.gpu_wmi_ctgp = SliderRow(
-            "Configurable TGP limit", 20, 115, 5, "W", "20 – 115 W target",
+            "Configurable TGP limit", 20, 115, 5, "W", "Default: BIOS Auto (100 W Perf / 115 W Max) • Range: 20 – 115 W",
             lambda v: self._run_async(f"WMI cTGP -> {v} W", lambda: self.client.set_gpu_wmi("ctgp", v)),
             accent="cyan",
         )
         self.gpu_wmi_boost = SliderRow(
-            "Dynamic boost budget", 0, 25, 5, "W", "0 – 25 W CPU-to-GPU boost",
+            "Dynamic boost budget", 0, 25, 5, "W", "Default: BIOS Auto (15–25 W) • Range: 0 – 25 W",
             lambda v: self._run_async(f"WMI Dynamic Boost -> {v} W", lambda: self.client.set_gpu_wmi("boost", v)),
             accent="amber",
         )
         self.gpu_wmi_temp = SliderRow(
-            "GPU thermal target", 75, 87, 1, "°C", "75 – 87 °C throttle threshold",
+            "GPU thermal target", 75, 87, 1, "°C", "Stock default: 87 °C • Range: 75 – 87 °C",
             lambda v: self._run_async(f"WMI GPU Temp Limit -> {v} °C", lambda: self.client.set_gpu_wmi("temp", v)),
             accent="crimson",
         )
@@ -672,12 +704,12 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         wl_card, _ = make_card("Wayland Display Controls", "Immediate session D-Bus updates")
         self.disp_hdr_toggle = ToggleRow(
             "HDR Mode (BT2100 Wayland)",
-            "Toggle color-mode 2 (HDR) / 0 (SDR)",
+            "Default: OFF (SDR) • Toggle color-mode 2 (HDR) / 0 (SDR)",
             lambda en: self._run_async(f"HDR -> {'ON' if en else 'OFF'}", lambda: self.client.set_hdr(en)),
         )
         self.disp_vrr_toggle = ToggleRow(
             "Variable Refresh Rate (VRR)",
-            "Adaptive sync on supported built-in / DP panels",
+            "Default: OFF • Adaptive sync on supported built-in / DP panels",
             lambda en: self._run_async(f"VRR -> {'ON' if en else 'OFF'}", lambda: self.client.set_vrr(en)),
         )
         hz_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -719,7 +751,7 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         self.bat_badge = make_badge("--%", "ok")
         bat_card, _ = make_card(
             "Battery charge mode",
-            "Choose between battery longevity limit, standard charging, or rapid charge",
+            "Default: Normal (100%) • Conservation (~80% recommended on AC) • Rapid Charge",
             self.bat_badge,
         )
         bat_pills = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
@@ -842,12 +874,12 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         guard_card, _ = make_card("Safe Driver Mode & PRIME", "Pre-GDM & runtime iGPU crash recovery")
         self.nv_safemode_row = ToggleRow(
             "Safe Driver Mode (iGPU Fallback)",
-            "Blacklist NVIDIA modules & reset WMI MUX off dGPU-only",
+            "Default: OFF • Blacklist NVIDIA modules & reset WMI MUX off dGPU-only",
             self._toggle_safe_mode,
         )
         self.nv_watchdog_row = ToggleRow(
             "Crash Recovery Watchdog",
-            "Detect Xid 79 / fallen off bus without waking RTD3",
+            "Default: ON • Detect Xid 79 / fallen off bus without waking RTD3",
             lambda en: self._run_async(
                 f"Crash Watchdog -> {'ON' if en else 'OFF'}",
                 lambda: self.client.set_nvidia_watchdog(en),
@@ -872,7 +904,7 @@ class LegionMainWindow(Gtk.ApplicationWindow):
             prime_row.append(b)
         self.nv_clkcap_row = SelectorRow(
             "GPU Clock Cap Preset",
-            "nvmlDeviceSetGpuLockedClocks",
+            "Default: Unlocked (Max boost 3090 MHz) • Presets: Unlocked / 1500 / 1800 / 2100 MHz",
             self._cycle_clk_cap,
         )
         for w in (self.nv_safemode_row, self.nv_watchdog_row, prime_row, self.nv_clkcap_row):
@@ -881,7 +913,7 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         mp_card, _ = make_card("Kernel Modprobe & Power (Reboot)", "/etc/modprobe.d/99-legionctl-nvidia.conf")
         self.nv_boost_row = ToggleRow(
             "Notebook Dynamic Boost (nvidia-powerd)",
-            "Share thermal headroom between CPU & GPU",
+            "Default: ON • Share thermal headroom between CPU & GPU",
             lambda en: self._run_async(
                 f"Dynamic Boost -> {'ON' if en else 'OFF'}",
                 lambda: self.client.set_nvidia_boost(en),
@@ -890,7 +922,7 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         )
         self.nv_persist_row = ToggleRow(
             "NVML Persistence Mode",
-            "Keep NVIDIA driver initialized between workloads",
+            "Default: OFF (recommended for RTD3 sleep) • Keep driver loaded when idle",
             lambda en: self._run_async(
                 f"Persistence Mode -> {'ON' if en else 'OFF'}",
                 lambda: self.client.set_nvidia_persistence(en),
@@ -899,17 +931,17 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         )
         self.nv_s0ix_row = ToggleRow(
             "S0ix Modern Standby (Reboot)",
-            "EnableS0ixPowerManagement",
+            "Default: ON • EnableS0ixPowerManagement",
             lambda en: self._start_nv_job("modprobe_update", {"enable_s0ix": en}, f"Applying S0ix={en}..."),
         )
         self.nv_rtd3_row = SelectorRow(
             "Runtime D3 Mode (Reboot)",
-            "DynamicPowerManagement",
+            "Default: fine (2) • DynamicPowerManagement",
             self._cycle_rtd3,
         )
         self.nv_rebar_row = ToggleRow(
             "PCIe Resizable BAR (Reboot)",
-            "EnableResizableBar",
+            "Default: OFF • EnableResizableBar",
             lambda en: self._start_nv_job("modprobe_update", {"enable_rebar": en}, f"Applying ReBAR={en}..."),
         )
         for w in (self.nv_boost_row, self.nv_persist_row, self.nv_s0ix_row, self.nv_rtd3_row, self.nv_rebar_row):
@@ -989,6 +1021,24 @@ class LegionMainWindow(Gtk.ApplicationWindow):
             self._run_async(f"CPU curve {payload[idx]['temp_c']}°C -> {payload[idx]['rpm']} RPM", lambda: self.client.update_fan_curve(cpu_points=payload))
         else:
             self._run_async(f"GPU curve {payload[idx]['temp_c']}°C -> {payload[idx]['rpm']} RPM", lambda: self.client.update_fan_curve(gpu_points=payload))
+
+    def _reset_cpu_defaults(self) -> None:
+        fallback = {"ppt_pl1_spl": 65, "ppt_pl2_sppt": 85, "ppt_pl3_fppt": 102}
+        targets: dict[str, int] = dict(fallback)
+        if self._snap and self._snap.power_fan.cpu_limits:
+            for key, default_val in fallback.items():
+                attr = self._snap.power_fan.cpu_limits.get(key)
+                if attr and attr.default_w is not None:
+                    targets[key] = attr.default_w
+
+        def _do() -> None:
+            for key, watts in targets.items():
+                self.client.set_cpu_pl(key, watts)
+
+        self._run_async(
+            f"CPU PL reset to BIOS defaults ({targets['ppt_pl1_spl']}/{targets['ppt_pl2_sppt']}/{targets['ppt_pl3_fppt']} W)",
+            _do,
+        )
 
     def _reset_default_curve(self) -> None:
         d = FanCurveConfig()
@@ -1131,9 +1181,8 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         self._start_nv_job(act, {}, f"Started {act}...")
 
     def _cycle_clk_cap(self, delta: int) -> None:
-        caps = [None, 1500, 1800, 2100]
-        self._clk_cap_idx = (self._clk_cap_idx + delta) % len(caps)
-        cap = caps[self._clk_cap_idx]
+        self._clk_cap_idx = (self._clk_cap_idx + delta) % len(self.CLK_CAP_PRESETS)
+        cap = self.CLK_CAP_PRESETS[self._clk_cap_idx]
         if cap is None:
             self._run_async("GPU Clocks unlocked", lambda: self.client.set_nvidia_clocks(reset=True), refresh_nv=True)
         else:
@@ -1396,15 +1445,26 @@ class LegionMainWindow(Gtk.ApplicationWindow):
                 b.remove_css_class("active")
             b.set_sensitive(not on_bat and pf.ext_module_loaded)
 
-        if "ppt_pl1_spl" in pf.cpu_limits:
-            a = pf.cpu_limits["ppt_pl1_spl"]
-            self.th_pl1.set_value(a.current_w, min_val=a.min_w, max_val=a.max_w, sensitive=not on_bat)
-        if "ppt_pl2_sppt" in pf.cpu_limits:
-            a = pf.cpu_limits["ppt_pl2_sppt"]
-            self.th_pl2.set_value(a.current_w, min_val=a.min_w, max_val=a.max_w, sensitive=not on_bat)
-        if "ppt_pl3_fppt" in pf.cpu_limits:
-            a = pf.cpu_limits["ppt_pl3_fppt"]
-            self.th_pl3.set_value(a.current_w, min_val=a.min_w, max_val=a.max_w, sensitive=not on_bat)
+        self.th_cpu_reset_btn.set_sensitive(not on_bat and bool(pf.cpu_limits))
+        for attr_key, slider in (
+            ("ppt_pl1_spl", self.th_pl1),
+            ("ppt_pl2_sppt", self.th_pl2),
+            ("ppt_pl3_fppt", self.th_pl3),
+        ):
+            if attr_key in pf.cpu_limits:
+                a = pf.cpu_limits[attr_key]
+                cap_parts: list[str] = []
+                if a.default_w is not None:
+                    cap_parts.append(f"BIOS default: {a.default_w} W")
+                if a.min_w is not None and a.max_w is not None:
+                    cap_parts.append(f"Range: {a.min_w} – {a.max_w} W")
+                slider.set_value(
+                    a.current_w,
+                    min_val=a.min_w,
+                    max_val=a.max_w,
+                    sensitive=not on_bat,
+                    caption=" • ".join(cap_parts) if cap_parts else None,
+                )
 
         set_badge(self.th_hyst_badge, f"Hysteresis {fc.hysteresis_c} °C", "ok" if fc.enabled else "neutral")
         self.th_curve_toggle.set_state(fc.enabled, sensitive=not on_bat)
@@ -1422,7 +1482,17 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         self.gpu_kpi_clk.update_values(f"{gpu.gpu_clock_mhz or 0:,} MHz", f"Mem {gpu.mem_clock_mhz or 0:,} MHz • +{gpu.core_offset_mhz or 0}/+{gpu.mem_offset_mhz or 0}", (gpu.gpu_clock_mhz or 0) / 2500.0)
         self.gpu_kpi_vram.update_values(f"{gpu.mem_used_mb or 0:,} MB", f"{gpu.mem_total_mb or 8192:,} MB Total • Util {gpu.gpu_util_pct or 0}%", (gpu.mem_used_mb or 0) / max(1, gpu.mem_total_mb or 8192))
 
-        self.gpu_power_slider.set_value(gpu.power_limit_w or gpu.power_default_w, min_val=gpu.power_min_w or 5, max_val=gpu.power_max_w or 115)
+        pwr_cap_txt = (
+            f"Stock default: {gpu.power_default_w or 50:g} W • "
+            f"Perf/Max: 100–{gpu.power_max_w or 115:g} W • "
+            f"Range: {gpu.power_min_w or 5:g} – {gpu.power_max_w or 115:g} W"
+        )
+        self.gpu_power_slider.set_value(
+            gpu.power_limit_w or gpu.power_default_w,
+            min_val=gpu.power_min_w or 5,
+            max_val=gpu.power_max_w or 115,
+            caption=pwr_cap_txt,
+        )
         self.gpu_core_slider.set_value(gpu.core_offset_mhz or 0, max_val=gpu.max_core_offset_mhz)
         self.gpu_mem_slider.set_value(gpu.mem_offset_mhz or 0, max_val=gpu.max_mem_offset_mhz)
         cur_mux = (gpu.gpu_working_mode or "hybrid").split()[0]
@@ -1565,7 +1635,8 @@ class LegionMainWindow(Gtk.ApplicationWindow):
             else:
                 btn.remove_css_class("active")
 
-        clk_s = f"{self._snap.gpu.gpu_clock_mhz} MHz" if (self._snap and self._snap.gpu.gpu_clock_mhz) else "Unlocked"
+        cap = self.CLK_CAP_PRESETS[self._clk_cap_idx]
+        clk_s = "Unlocked" if cap is None else f"≤{cap} MHz"
         self.nv_clkcap_row.set_value(clk_s)
 
         self.nv_boost_row.set_state(nv.dynamic_boost_active if nv.dynamic_boost_active is not None else nv.dynamic_boost_enabled)

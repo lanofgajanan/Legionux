@@ -749,7 +749,8 @@ class GuiTests(unittest.TestCase):
 
             gi.require_version("Gtk", "4.0")
             gi.require_version("Gdk", "4.0")
-            from gi.repository import Gdk, Gtk  # type: ignore
+            gi.require_version("Gio", "2.0")
+            from gi.repository import Gdk, Gio, Gtk  # type: ignore
         except Exception as exc:
             self.skipTest(f"GTK4 not available: {exc}")
 
@@ -786,6 +787,7 @@ class GuiTests(unittest.TestCase):
         # 3. Reboot-pending guard on Update Driver button & download progress rendering
         dummy_snap = DaemonClientRpcTests()._dummy_snapshot()
         app = LegionGuiApp()
+        app.set_flags(Gio.ApplicationFlags.NON_UNIQUE)
         app.register(None)
         with mock.patch("legionctl.gui.app.LegionClient") as mock_cli_cls:
             cli = mock_cli_cls.return_value
@@ -851,11 +853,26 @@ class GuiTests(unittest.TestCase):
                         "update", {"latest": False}, "Checking / updating NVIDIA driver..."
                     )
 
-                # Verify clean fan stepper labels (− / + instead of -200) and disabled Panel Overdrive when unsupported
-                self.assertEqual(win.th_fan1_ctrl.dec_btn.get_label(), "−")
-                self.assertEqual(win.th_fan1_ctrl.inc_btn.get_label(), "+")
+                # Verify clean fan stepper labels (− / + instead of -200), reverse-engineered defaults, and Panel Overdrive guard
+                from legionctl.config import DEFAULT_GPU_OC_CORE_MHZ, DEFAULT_GPU_OC_MEM_MHZ
                 from legionctl.core.display import DisplayStatus
 
+                self.assertEqual(DEFAULT_GPU_OC_CORE_MHZ, 150)
+                self.assertEqual(DEFAULT_GPU_OC_MEM_MHZ, 300)
+                self.assertIsNotNone(win.gpu_legion_oc_btn)
+                self.assertIsNotNone(win.th_cpu_reset_btn)
+                self.assertIn("+150 MHz", win.gpu_core_slider.caption_lbl.get_label())
+                self.assertIn("3090 MHz", win.gpu_core_slider.caption_lbl.get_label())
+                self.assertIn("+300 MHz", win.gpu_mem_slider.caption_lbl.get_label())
+                self.assertIn("12001 MHz", win.gpu_mem_slider.caption_lbl.get_label())
+                self.assertEqual(win.nv_clkcap_row.val_lbl.get_label(), "Unlocked")
+
+                self.assertEqual(win.th_fan1_ctrl.dec_btn.get_label(), "−")
+                self.assertEqual(win.th_fan1_ctrl.inc_btn.get_label(), "+")
+
+                dummy_snap.power_fan.cpu_limits["ppt_pl1_spl"] = PowerLimitAttr(
+                    "ppt_pl1_spl", "PL1", 65, 65, 40, 95, 1
+                )
                 dummy_snap.displays = [
                     DisplayStatus(
                         connector="eDP-2",
@@ -880,6 +897,8 @@ class GuiTests(unittest.TestCase):
                 ]
                 win._apply_snapshot(dummy_snap, True)
                 self.assertFalse(win.disp_od_toggle.switch.get_sensitive())
+                self.assertIn("65 W", win.th_pl1.caption_lbl.get_label())
+                self.assertIn("40 – 95 W", win.th_pl1.caption_lbl.get_label())
             finally:
                 win.close()
 
