@@ -1,0 +1,31 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=LegionCtl
+GenericName=Lenovo Legion Hardware Control
+Comment=Control fans, thermal presets, GPU power/OC, HDR display, battery, and NVIDIA drivers on Lenovo Legion
+Exec=/usr/local/bin/legionctl --no-update gui
+TryExec=/usr/local/bin/legionctl
+Icon=io.legionux.LegionCtl
+Terminal=false
+Categories=Settings;HardwareSettings;
+Keywords=lenovo;legion;fan;thermal;gpu;nvidia;hdr;battery;overclock;performance;
+StartupNotify=true
+StartupWMClass=io.legionux.LegionCtl
+Actions=tui;quiet;balanced;performance;
+
+[Desktop Action tui]
+Name=Open Terminal Dashboard (TUI)
+Exec=gnome-terminal -- /usr/local/bin/legionctl tui
+
+[Desktop Action quiet]
+Name=Switch to Quiet Mode
+Exec=/usr/local/bin/legionctl mode quiet
+
+[Desktop Action balanced]
+Name=Switch to Balanced Mode
+Exec=/usr/local/bin/legionctl mode balanced
+
+[Desktop Action performance]
+Name=Switch to Performance Mode
+Exec=/usr/local/bin/legionctl mode performance

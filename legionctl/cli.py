@@ -1024,6 +1024,36 @@ def gui(ctx: click.Context) -> None:
     run_gui()
 
 
+@main.command("install-app")
+@click.option("--user", "user_only", is_flag=True, help="Install desktop launcher in ~/.local/share/applications (no sudo).")
+@click.option("--system", "system_wide", is_flag=True, help="Install desktop launcher system-wide in /usr/share/applications (requires root).")
+def install_app_cmd(user_only: bool, system_wide: bool) -> None:
+    """Install LegionCtl into the Ubuntu application launcher & dock."""
+    import subprocess
+    from pathlib import Path
+
+    if user_only and system_wide:
+        raise click.UsageError("Specify at most one of --user or --system")
+
+    chk = check_install()
+    src = chk.source_dir or Path(__file__).resolve().parent.parent
+    script = src / "scripts" / "install-desktop-app.sh"
+    if not script.is_file():
+        raise click.ClickException(f"Desktop installer script not found: {script}")
+
+    if system_wide:
+        args = ["--system"]
+    elif user_only:
+        args = ["--user"]
+    else:
+        args = ["--system"] if os.geteuid() == 0 else ["--user"]
+
+    res = subprocess.run(["bash", str(script), *args], capture_output=True, text=True)
+    if res.returncode != 0:
+        raise click.ClickException((res.stderr or res.stdout or f"exit {res.returncode}").strip())
+    console.print(f"[green]{(res.stdout or 'Installed LegionCtl Ubuntu desktop app.').strip()}[/]")
+
+
 @main.command("update")
 @click.option("--verbose", is_flag=True, help="Show detailed build and installation output.")
 def update_cmd(verbose: bool) -> None:

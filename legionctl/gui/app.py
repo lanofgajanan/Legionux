@@ -5,6 +5,7 @@ from __future__ import annotations
 import sys
 import threading
 import time
+from pathlib import Path
 from typing import Any, Callable
 
 import gi
@@ -19,6 +20,7 @@ from legionctl.config import FanCurveConfig, FanCurvePoint
 from legionctl.core.nvidia_driver import NvidiaDriverStatus
 from legionctl.core.telemetry import SystemSnapshot
 from legionctl.gui.theme import LEGION_DARK_CSS
+from legionctl.installer import check_install, run_install, wait_for_daemon
 from legionctl.gui.widgets import (
     FanCurveCanvas,
     FanSpeedControlRow,
@@ -55,6 +57,7 @@ class LegionMainWindow(Gtk.ApplicationWindow):
     def __init__(self, app: Gtk.Application) -> None:
         super().__init__(application=app, title="LegionCtl — Hardware Control")
         self.set_default_size(1280, 800)
+        self.set_icon_name("io.legionux.LegionCtl")
         self.add_css_class("legion-window")
 
         self.client = LegionClient()
@@ -66,6 +69,7 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         self._nv_status: NvidiaDriverStatus | None = None
         self._nv_job: dict[str, Any] | None = None
         self._nv_job_id: str | None = None
+        self._install_source_dir: Path | None = None
         self._force_nv_refresh = True
         self._active_view = "overview"
         self._clk_cap_idx = 0
@@ -224,10 +228,18 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         live.append(self.top_gpu_lbl)
         live.append(self.top_fan_lbl)
 
+        self.sync_service_btn = make_button(
+            "Sync Service",
+            self._on_sync_service_clicked,
+            variant="primary",
+        )
+        self.sync_service_btn.set_visible(False)
+
         refresh_btn = make_button("Refresh", lambda _b: self._manual_refresh())
 
         bar.append(tcol)
         bar.append(live)
+        bar.append(self.sync_service_btn)
         bar.append(refresh_btn)
         return bar
 
@@ -1114,12 +1126,69 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         nxt = modes[(cur + delta) % len(modes)]
         self._start_nv_job("modprobe_update", {"dynamic_power_management": nxt}, f"Applying RTD3={nxt}...")
 
+    def _set_sync_btn_state(self, visible: bool, tooltip: str = "") -> bool:
+        self.sync_service_btn.set_visible(visible)
+        if tooltip:
+            self.sync_service_btn.set_tooltip_text(
+                f"Sync /opt/legionctl, kmod & legionctld ({tooltip})"
+            )
+        return False
+
+    def _on_sync_service_clicked(self, _btn: Gtk.Button | None = None) -> None:
+        src = self._install_source_dir
+        if src is None:
+            chk = check_install()
+            src = chk.source_dir
+        if src is None:
+            self._set_toast("LegionCtl source directory not found.", True)
+            return
+        self.sync_service_btn.set_sensitive(False)
+        self.sync_service_btn.set_label("Syncing...")
+        self._set_toast("Updating background service & desktop launcher (password prompt)...")
+
+        def _worker() -> None:
+            try:
+                rc = run_install(src, quiet=True)
+                if rc == 0:
+                    wait_for_daemon(timeout_s=8.0)
+                    GLib.idle_add(self._set_sync_btn_state, False, "")
+                    self._force_nv_refresh = True
+                    self._wake_evt.set()
+                    GLib.idle_add(
+                        self._set_toast,
+                        "LegionCtl service, kernel module, and desktop app updated.",
+                        False,
+                    )
+                else:
+                    GLib.idle_add(
+                        self._set_toast,
+                        f"Service sync exited with code {rc} (canceled or failed).",
+                        True,
+                    )
+            except Exception as exc:
+                GLib.idle_add(self._set_toast, str(exc), True)
+            finally:
+                GLib.idle_add(self.sync_service_btn.set_label, "Sync Service")
+                GLib.idle_add(self.sync_service_btn.set_sensitive, True)
+
+        threading.Thread(target=_worker, daemon=True).start()
+
     # --- Background Polling Loop ---
     def _bg_poll_loop(self) -> None:
         last_snap = 0.0
         last_nv = 0.0
         last_job = 0.0
+        checked_install = False
         while not self._stop_evt.is_set():
+            if not checked_install:
+                checked_install = True
+                try:
+                    chk = check_install()
+                    if chk.needed and chk.source_dir is not None:
+                        self._install_source_dir = chk.source_dir
+                        GLib.idle_add(self._set_sync_btn_state, True, "; ".join(chk.reasons))
+                except Exception:
+                    pass
             now = time.monotonic()
             with self._lock:
                 job_id = self._nv_job_id
@@ -1479,6 +1548,7 @@ class LegionGuiApp(Gtk.Application):
         super().__init__(application_id="io.legionux.LegionCtl")
 
     def do_activate(self) -> None:
+        Gtk.Window.set_default_icon_name("io.legionux.LegionCtl")
         provider = Gtk.CssProvider()
         provider.load_from_data(LEGION_DARK_CSS.encode("utf-8"))
         display = Gdk.Display.get_default()
@@ -1493,5 +1563,7 @@ class LegionGuiApp(Gtk.Application):
 
 
 def main() -> None:
+    GLib.set_application_name("LegionCtl")
+    GLib.set_prgname("io.legionux.LegionCtl")
     app = LegionGuiApp()
     app.run(sys.argv[:1])

@@ -34,6 +34,9 @@ _FINGERPRINT_PATTERNS = (
     "bin/legionctl",
     "scripts/install-system.sh",
     "scripts/build-kmod.sh",
+    "scripts/install-desktop-app.sh",
+    "desktop/io.legionux.LegionCtl.desktop",
+    "desktop/io.legionux.LegionCtl.svg",
 )
 
 

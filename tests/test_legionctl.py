@@ -691,6 +691,7 @@ class CliSmokeTests(unittest.TestCase):
             ["--no-update", "--help"],
             ["tui", "--help"],
             ["gui", "--help"],
+            ["install-app", "--help"],
             ["update", "--help"],
             ["fan", "table", "--help"],
             ["fan", "curve", "--help"],
@@ -849,6 +850,44 @@ class GuiTests(unittest.TestCase):
                     )
             finally:
                 win.close()
+
+    def test_desktop_app_files_and_user_install(self) -> None:
+        import os
+        import shutil
+        import subprocess
+
+        root = Path(__file__).resolve().parent.parent
+        desktop_src = root / "desktop" / "io.legionux.LegionCtl.desktop"
+        icon_src = root / "desktop" / "io.legionux.LegionCtl.svg"
+        script = root / "scripts" / "install-desktop-app.sh"
+        self.assertTrue(desktop_src.is_file())
+        self.assertTrue(icon_src.is_file())
+        self.assertTrue(script.is_file())
+
+        dtxt = desktop_src.read_text(encoding="utf-8")
+        self.assertIn("StartupWMClass=io.legionux.LegionCtl", dtxt)
+        self.assertIn("Icon=io.legionux.LegionCtl", dtxt)
+        if shutil.which("desktop-file-validate"):
+            v = subprocess.run(["desktop-file-validate", str(desktop_src)], capture_output=True, text=True)
+            self.assertEqual(v.returncode, 0, v.stdout + v.stderr)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            env = dict(os.environ)
+            env["HOME"] = tmp
+            res = subprocess.run(["bash", str(script), "--user"], env=env, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+
+            tpath = Path(tmp)
+            wrapper = tpath / ".local" / "bin" / "legionctl-gui"
+            installed_desktop = tpath / ".local" / "share" / "applications" / "io.legionux.LegionCtl.desktop"
+            installed_icon = tpath / ".local" / "share" / "icons" / "hicolor" / "scalable" / "apps" / "io.legionux.LegionCtl.svg"
+            self.assertTrue(wrapper.is_file())
+            self.assertTrue(os.access(wrapper, os.X_OK))
+            self.assertTrue(installed_desktop.is_file())
+            self.assertTrue(installed_icon.is_file())
+            if shutil.which("desktop-file-validate"):
+                v2 = subprocess.run(["desktop-file-validate", str(installed_desktop)], capture_output=True, text=True)
+                self.assertEqual(v2.returncode, 0, v2.stdout + v2.stderr)
 
 
 if __name__ == "__main__":

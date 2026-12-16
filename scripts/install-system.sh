@@ -55,7 +55,7 @@ systemctl stop legionctld.service 2>/dev/null || true
 # 2. Root-owned install copy (a root daemon must not execute user-writable code).
 step "Copying files to $INSTALL_ROOT"
 STAGE="$(mktemp -d /opt/.legionctl.XXXXXX)"
-for item in legionctl kmod bin scripts README.md pyproject.toml; do
+for item in legionctl kmod bin scripts desktop README.md pyproject.toml; do
   [[ -e "$SRC_DIR/$item" ]] && cp -a "$SRC_DIR/$item" "$STAGE/"
 done
 find "$STAGE" -name "__pycache__" -type d -prune -exec rm -rf {} +
@@ -150,7 +150,11 @@ for _ in $(seq 1 40); do
   sleep 0.25
 done
 
-# 7. Record install state (fingerprint lets `legionctl` detect future changes).
+# 7. Desktop application entry & icon.
+step "Installing Ubuntu desktop application entry & icon"
+run "$INSTALL_ROOT/scripts/install-desktop-app.sh" --system "$TARGET_USER"
+
+# 8. Record install state (fingerprint lets `legionctl` detect future changes).
 python3 - "$SRC_DIR" "$KVER" "$KMOD_STATUS" <<'PY' >> "$LOG" 2>&1
 import sys
 sys.path.insert(0, "/opt/legionctl")
