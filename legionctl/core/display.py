@@ -38,6 +38,7 @@ class DisplayStatus:
     overdrive: bool | None
     scale: float
     is_builtin: bool
+    overdrive_supported: bool = False
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> "DisplayStatus":
@@ -59,6 +60,7 @@ class DisplayStatus:
             overdrive=data.get("overdrive"),
             scale=float(data.get("scale", 1.0)),
             is_builtin=bool(data.get("is_builtin", False)),
+            overdrive_supported=bool(data.get("overdrive_supported", False)),
         )
 
 
@@ -98,7 +100,8 @@ class DisplayController:
             for m_spec in lm_mons:
                 scale_by_conn[m_spec[0]] = float(scale)
 
-        overdrive = self.get_overdrive()
+        od_supported = self.is_overdrive_supported()
+        overdrive = self.get_overdrive() if od_supported else None
         results: list[DisplayStatus] = []
         for mon_info, modes, mon_props in monitors:
             conn, vendor, product, _serial_str = mon_info
@@ -141,9 +144,10 @@ class DisplayController:
                     hdr_supported=hdr_supported,
                     hdr_enabled=hdr_enabled,
                     color_mode=color_mode,
-                    overdrive=overdrive if mon_props.get("is-builtin", False) else None,
+                    overdrive=overdrive if (mon_props.get("is-builtin", False) and od_supported) else None,
                     scale=scale_by_conn.get(conn, 1.0),
                     is_builtin=bool(mon_props.get("is-builtin", False)),
+                    overdrive_supported=od_supported if mon_props.get("is-builtin", False) else False,
                 )
             )
         return results
@@ -252,9 +256,25 @@ class DisplayController:
     def set_vrr(self, enabled: bool, connector: str | None = None) -> DisplayStatus:
         return self._apply_change(connector=connector, vrr=enabled)
 
-    def get_overdrive(self) -> bool | None:
+    def is_overdrive_supported(self) -> bool:
+        from legionctl.core.sysfs import read_text
+
         ext = find_ext_module()
         if not ext:
+            return False
+        caps = read_text(ext / "capabilities") or ""
+        for line in caps.splitlines():
+            if line.startswith("support_overdrive="):
+                try:
+                    if int(line.split("=", 1)[1].strip()) > 0:
+                        return True
+                except ValueError:
+                    pass
+        return read_int(ext / "overdrive") == 1
+
+    def get_overdrive(self) -> bool | None:
+        ext = find_ext_module()
+        if not ext or not self.is_overdrive_supported():
             return None
         v = read_int(ext / "overdrive")
         return None if v is None else bool(v)
@@ -265,4 +285,14 @@ class DisplayController:
             raise HardwareUnsupportedError(
                 "legion_wmi_ext kernel module not loaded. Run scripts/install-system.sh to control Panel Overdrive."
             )
-        write_text(ext / "overdrive", "1" if enabled else "0")
+        try:
+            write_text(ext / "overdrive", "1" if enabled else "0")
+        except OSError as exc:
+            raise HardwareUnsupportedError(
+                f"Panel Overdrive is not supported by this display/BIOS ({exc.strerror or exc})."
+            ) from exc
+        actual = read_int(ext / "overdrive")
+        if actual is None or bool(actual) != enabled:
+            raise HardwareUnsupportedError(
+                "Panel Overdrive is not supported by this display/BIOS (WMI support_overdrive=0; hardware did not latch state)"
+            )

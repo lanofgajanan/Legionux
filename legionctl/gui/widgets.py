@@ -103,16 +103,16 @@ class KpiCard(Gtk.Box):
     """Compact telemetry card with KPI value, meter bar, and subtext."""
 
     def __init__(self, label: str, accent: str = "cyan") -> None:
-        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8)
         self.add_css_class("legion-kpi-card")
         self.set_hexpand(True)
 
-        self.title_lbl = make_label(label, css_classes=("legion-muted",))
+        self.title_lbl = make_label(label, css_classes=("legion-caption",))
         self.value_lbl = make_label("--", css_classes=("legion-mono-kpi",))
         self.bar = Gtk.ProgressBar()
         self.bar.set_fraction(0.0)
-        if accent != "cyan":
-            self.bar.add_css_class(accent)
+        if accent == "crimson":
+            self.bar.add_css_class("crimson")
         self.sub_lbl = make_label("--", css_classes=("legion-mono-small",), wrap=True)
 
         self.append(self.title_lbl)
@@ -306,7 +306,7 @@ class SelectorRow(Gtk.Box):
 
 
 class FanSpeedControlRow(Gtk.Box):
-    """Interactive fan channel row: -200/+200 steppers, RPM slider, Auto & quick presets."""
+    """Interactive fan channel row: −/+ 200 RPM steppers, slider, Auto & quick presets."""
 
     PRESETS = (2200, 3000, 3600, 4600, 5400)
 
@@ -331,7 +331,7 @@ class FanSpeedControlRow(Gtk.Box):
         # Header: Channel title + Live RPM badge + Target RPM
         hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.title_lbl = make_label(title, css_classes=("legion-row-title",), hexpand=True)
-        self.live_badge = make_badge("NOW: -- RPM", "neutral")
+        self.live_badge = make_badge("-- RPM", "neutral")
         self.target_lbl = make_label("Auto", css_classes=("legion-mono-val",), xalign=1.0)
         hdr.append(self.title_lbl)
         hdr.append(self.live_badge)
@@ -352,22 +352,30 @@ class FanSpeedControlRow(Gtk.Box):
             self.scale.add_css_class(f"legion-{accent}")
         self.scale.connect("value-changed", self._on_scale_changed)
 
-        # Interactive Controls Row: -200 | +200 | Auto | Quick RPM presets
+        # Interactive Controls Row: −/+ steppers | Auto | Quick RPM presets
         ctrl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
-        self.dec_btn = make_button("-200", lambda _b: self._nudge(-200), css_class="legion-step-btn")
-        self.inc_btn = make_button("+200", lambda _b: self._nudge(+200), css_class="legion-step-btn")
+        self.dec_btn = make_button("−", lambda _b: self._nudge(-200), css_class="legion-step-btn")
+        self.dec_btn.set_tooltip_text("Decrease target by 200 RPM")
+        self.inc_btn = make_button("+", lambda _b: self._nudge(+200), css_class="legion-step-btn")
+        self.inc_btn.set_tooltip_text("Increase target by 200 RPM")
+        step_lbl = make_label("Step 200", css_classes=("legion-muted",))
+        sep = Gtk.Separator(orientation=Gtk.Orientation.VERTICAL)
         self.auto_btn = make_button("Auto", lambda _b: self._on_auto(), css_class="legion-pill")
         ctrl.append(self.dec_btn)
+        ctrl.append(step_lbl)
         ctrl.append(self.inc_btn)
+        ctrl.append(sep)
         ctrl.append(self.auto_btn)
 
         spacer = Gtk.Box()
         spacer.set_hexpand(True)
         ctrl.append(spacer)
+        ctrl.append(make_label("Presets", css_classes=("legion-muted",)))
 
         self._preset_btns: dict[int, Gtk.Button] = {}
         for rpm in self.PRESETS:
             b = make_button(f"{rpm}", lambda _b, r=rpm: self._commit(r), css_class="legion-pill")
+            b.set_tooltip_text(f"Set target speed to {rpm:,} RPM")
             self._preset_btns[rpm] = b
             ctrl.append(b)
 
@@ -413,7 +421,7 @@ class FanSpeedControlRow(Gtk.Box):
             self.adj.set_lower(self._min_rpm)
             self.adj.set_upper(self._max_rpm)
 
-            live_txt = f"NOW: {rpm:,} RPM" if rpm is not None else "NOW: -- RPM"
+            live_txt = f"{rpm:,} RPM" if rpm is not None else "-- RPM"
             set_badge(self.live_badge, live_txt, "info" if rpm else "neutral")
 
             if target_rpm:
@@ -577,8 +585,22 @@ class FanCurveCanvas(Gtk.Box):
         def draw_series(pts: list[FanCurvePoint], rgb: tuple[float, float, float]) -> None:
             if not pts:
                 return
+            # Translucent area fill underneath curve
+            cr.set_source_rgba(rgb[0], rgb[1], rgb[2], 0.12)
+            base_y = pad_t + plot_h
+            for idx, pt in enumerate(pts):
+                px, py = tx(pt.temp_c), ry(pt.rpm)
+                if idx == 0:
+                    cr.move_to(px, base_y)
+                    cr.line_to(px, py)
+                else:
+                    cr.line_to(px, py)
+            cr.line_to(tx(pts[-1].temp_c), base_y)
+            cr.close_path()
+            cr.fill()
+
             cr.set_source_rgb(*rgb)
-            cr.set_line_width(2.5)
+            cr.set_line_width(2.2)
             for idx, pt in enumerate(pts):
                 px, py = tx(pt.temp_c), ry(pt.rpm)
                 if idx == 0:
@@ -590,28 +612,52 @@ class FanCurveCanvas(Gtk.Box):
             for pt in pts:
                 px, py = tx(pt.temp_c), ry(pt.rpm)
                 cr.set_source_rgb(*rgb)
-                cr.arc(px, py, 4.5, 0, 6.2831853)
+                cr.arc(px, py, 4.0, 0, 6.2831853)
                 cr.fill()
-                cr.set_source_rgb(10 / 255, 13 / 255, 18 / 255)
+                cr.set_source_rgb(11 / 255, 14 / 255, 19 / 255)
                 cr.set_line_width(1.5)
-                cr.arc(px, py, 4.5, 0, 6.2831853)
+                cr.arc(px, py, 4.0, 0, 6.2831853)
                 cr.stroke()
 
         draw_series(self._gpu_points, (225 / 255, 29 / 255, 72 / 255))
         draw_series(self._cpu_points, (34 / 255, 211 / 255, 238 / 255))
 
-        # Live temperature vertical markers
+        # Live temperature vertical crosshairs & top labels
         if self._cpu_temp is not None:
             cx = tx(self._cpu_temp)
-            cr.set_source_rgba(34 / 255, 211 / 255, 238 / 255, 0.55)
+            cr.set_source_rgba(34 / 255, 211 / 255, 238 / 255, 0.70)
             cr.set_line_width(1.2)
+            cr.set_dash([4.0, 3.0])
             cr.move_to(cx, pad_t)
             cr.line_to(cx, pad_t + plot_h)
             cr.stroke()
+            cr.set_dash([])
+            cr.move_to(min(pad_l + plot_w - 42, cx + 4), pad_t + 10)
+            cr.show_text(f"CPU {self._cpu_temp:.0f}°C")
         if self._gpu_temp is not None:
             gx = tx(self._gpu_temp)
-            cr.set_source_rgba(225 / 255, 29 / 255, 72 / 255, 0.55)
+            cr.set_source_rgba(225 / 255, 29 / 255, 72 / 255, 0.75)
             cr.set_line_width(1.2)
+            cr.set_dash([4.0, 3.0])
             cr.move_to(gx, pad_t)
             cr.line_to(gx, pad_t + plot_h)
             cr.stroke()
+            cr.set_dash([])
+            cr.move_to(min(pad_l + plot_w - 42, gx + 4), pad_t + 22)
+            cr.show_text(f"GPU {self._gpu_temp:.0f}°C")
+
+        # Inline plot legend (top-left)
+        cr.set_font_size(10)
+        cr.set_source_rgb(34 / 255, 211 / 255, 238 / 255)
+        cr.arc(pad_l + 8, pad_t + 8, 3.5, 0, 6.2831853)
+        cr.fill()
+        cr.set_source_rgb(148 / 255, 163 / 255, 184 / 255)
+        cr.move_to(pad_l + 16, pad_t + 11)
+        cr.show_text("CPU")
+
+        cr.set_source_rgb(225 / 255, 29 / 255, 72 / 255)
+        cr.arc(pad_l + 52, pad_t + 8, 3.5, 0, 6.2831853)
+        cr.fill()
+        cr.set_source_rgb(148 / 255, 163 / 255, 184 / 255)
+        cr.move_to(pad_l + 60, pad_t + 11)
+        cr.show_text("GPU")

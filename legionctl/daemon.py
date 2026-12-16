@@ -316,6 +316,7 @@ class LegionDaemon:
                     "fan_curve_enabled": self.cfg.fan_curve.enabled,
                     "last_curve_targets": self._last_curve_targets,
                     "overdrive": self.disp.get_overdrive(),
+                    "overdrive_supported": self.disp.is_overdrive_supported(),
                 }
                 return snap
             if method == "set_thermal_mode":

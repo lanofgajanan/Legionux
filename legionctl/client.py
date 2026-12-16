@@ -140,10 +140,14 @@ class LegionClient:
                 snap = SystemSnapshot.from_dict(raw)
                 if include_display:
                     snap.displays = self.disp.get_displays()
-                    daemon_od = (raw.get("daemon") or {}).get("overdrive")
-                    if daemon_od is not None:
-                        for d in snap.displays:
-                            if d.is_builtin and d.overdrive is None:
+                    daemon_info = raw.get("daemon") or {}
+                    daemon_od = daemon_info.get("overdrive")
+                    daemon_od_sup = daemon_info.get("overdrive_supported")
+                    for d in snap.displays:
+                        if d.is_builtin:
+                            if daemon_od_sup is not None:
+                                d.overdrive_supported = bool(daemon_od_sup)
+                            if daemon_od is not None and d.overdrive is None and d.overdrive_supported:
                                 d.overdrive = bool(daemon_od)
                 return snap
             except DaemonConnectionError:

@@ -492,33 +492,39 @@ static ssize_t overdrive_show(struct kobject *kobj, struct kobj_attribute *attr,
 	u32 val = 0;
 	int ret;
 
-	if (cap_sup_od) {
-		ret = gz_get(GZ_GET_OD_STATUS, &val);
-		if (ret == 0)
-			return sysfs_emit(buf, "%u\n", val);
-	}
+	ret = gz_get(GZ_GET_OD_STATUS, &val);
+	if (ret == 0 && (cap_sup_od || val != 0))
+		return sysfs_emit(buf, "%u\n", val);
+
 	ret = other_get_feature(CAP_OVERDRIVE, &val);
-	if (ret)
-		return ret;
-	return sysfs_emit(buf, "%u\n", val);
+	if (ret == 0)
+		return sysfs_emit(buf, "%u\n", val);
+
+	ret = gz_get(GZ_GET_OD_STATUS, &val);
+	if (ret == 0)
+		return sysfs_emit(buf, "%u\n", val);
+
+	return ret;
 }
 
 static ssize_t overdrive_store(struct kobject *kobj, struct kobj_attribute *attr,
 			       const char *buf, size_t count)
 {
-	u32 val;
+	u32 val, rb = 0;
 	int ret;
 
 	if (kstrtou32(buf, 0, &val) || val > 1)
 		return -EINVAL;
 
-	if (cap_sup_od) {
-		ret = gz_set(GZ_SET_OD_STATUS, val);
-		if (ret == 0)
-			return count;
-	}
+	ret = gz_set(GZ_SET_OD_STATUS, val);
+	if (ret == 0 && gz_get(GZ_GET_OD_STATUS, &rb) == 0 && rb == val)
+		return count;
+
 	ret = other_set_feature(CAP_OVERDRIVE, val);
-	return ret ? ret : count;
+	if (ret == 0 && other_get_feature(CAP_OVERDRIVE, &rb) == 0 && rb == val)
+		return count;
+
+	return -EOPNOTSUPP;
 }
 static struct kobj_attribute attr_overdrive = __ATTR_RW(overdrive);
 

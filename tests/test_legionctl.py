@@ -24,7 +24,7 @@ from legionctl.core.power_fan import FanChannelStatus, PowerFanStatus, PowerLimi
 from legionctl.core.system_ctrl import SystemStatus
 from legionctl.core.telemetry import SystemSnapshot
 from legionctl.daemon import LegionDaemon
-from legionctl.errors import HardwarePermissionError, HardwarePolicyError
+from legionctl.errors import HardwarePermissionError, HardwarePolicyError, HardwareUnsupportedError
 
 
 class FanCurveEngineTests(unittest.TestCase):
@@ -848,8 +848,64 @@ class GuiTests(unittest.TestCase):
                     mock_start.assert_called_once_with(
                         "update", {"latest": False}, "Checking / updating NVIDIA driver..."
                     )
+
+                # Verify clean fan stepper labels (− / + instead of -200) and disabled Panel Overdrive when unsupported
+                self.assertEqual(win.th_fan1_ctrl.dec_btn.get_label(), "−")
+                self.assertEqual(win.th_fan1_ctrl.inc_btn.get_label(), "+")
+                from legionctl.core.display import DisplayStatus
+
+                dummy_snap.displays = [
+                    DisplayStatus(
+                        connector="eDP-2",
+                        display_name="Built-in display",
+                        vendor="AUO",
+                        product="B153UAN02.H",
+                        width=1920,
+                        height=1200,
+                        refresh_hz=165.0,
+                        current_mode_id="1920x1200@165.000+vrr",
+                        available_refresh_rates=[165.0, 60.0],
+                        vrr_supported=True,
+                        vrr_enabled=True,
+                        hdr_supported=True,
+                        hdr_enabled=True,
+                        color_mode=2,
+                        overdrive=None,
+                        scale=1.0,
+                        is_builtin=True,
+                        overdrive_supported=False,
+                    )
+                ]
+                win._apply_snapshot(dummy_snap, True)
+                self.assertFalse(win.disp_od_toggle.switch.get_sensitive())
             finally:
                 win.close()
+
+    def test_display_overdrive_readback_verification(self) -> None:
+        from legionctl.core.display import DisplayController
+
+        disp = DisplayController()
+        with tempfile.TemporaryDirectory() as tmp:
+            ext = Path(tmp)
+            (ext / "capabilities").write_text("support_overdrive=0\n", encoding="utf-8")
+            (ext / "overdrive").write_text("0\n", encoding="utf-8")
+
+            with mock.patch("legionctl.core.display.find_ext_module", return_value=ext):
+                self.assertFalse(disp.is_overdrive_supported())
+                self.assertIsNone(disp.get_overdrive())
+                # Simulating firmware silently ignoring write -> readback remains 0
+                with mock.patch("legionctl.core.display.write_text"):
+                    with self.assertRaises(HardwareUnsupportedError):
+                        disp.set_overdrive(True)
+
+                # When firmware/sysfs latches 1 cleanly, set_overdrive(True) succeeds
+                (ext / "capabilities").write_text("support_overdrive=1\n", encoding="utf-8")
+                with mock.patch(
+                    "legionctl.core.display.write_text",
+                    side_effect=lambda p, v: p.write_text(f"{v}\n", encoding="utf-8"),
+                ):
+                    disp.set_overdrive(True)
+                    self.assertTrue(disp.get_overdrive())
 
     def test_desktop_app_files_and_user_install(self) -> None:
         import os

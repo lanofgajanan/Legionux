@@ -303,11 +303,15 @@ class LegionTUI:
 
         if self.tab == 3:
             rates = disp.available_refresh_rates if disp else []
+            if disp and not disp.overdrive_supported and pf.ext_module_loaded:
+                od_str = "n/a (unsupported)"
+            else:
+                od_str = self._onoff(disp.overdrive if disp else None)
             return [
                 ("HDR Mode (BT2100 Wayland)", "ON" if (disp and disp.hdr_enabled) else "OFF", ("toggle_hdr", None)),
                 ("Refresh Rate", f"< {disp.refresh_hz:g} Hz >" if disp else "n/a", ("cycle_hz", rates)),
                 ("Variable Refresh Rate (VRR)", "ON" if (disp and disp.vrr_enabled) else "OFF", ("toggle_vrr", None)),
-                ("Panel Overdrive (WMI OD)", self._onoff(disp.overdrive if disp else None), ("toggle_od", None)),
+                ("Panel Overdrive (WMI OD)", od_str, ("toggle_od", None)),
             ]
 
         if self.tab == 4:
