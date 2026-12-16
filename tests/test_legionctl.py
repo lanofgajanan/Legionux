@@ -1145,12 +1145,12 @@ class GuiTests(unittest.TestCase):
             sctl = SystemController()
             with mock.patch("legionctl.core.system_ctrl.find_ext_module", return_value=ext):
                 st = sctl.get_status()
-                self.assertFalse(st.win_key_lock_supported)
+                self.assertTrue(st.win_key_lock_supported)
                 self.assertFalse(st.touchpad_lock_supported)
-                self.assertIsNone(st.win_key_lock)
+                self.assertEqual(st.win_key_lock, True)
                 self.assertIsNone(st.touchpad_lock)
-                with self.assertRaises(HardwareUnsupportedError):
-                    sctl.set_ext_toggle("win_key_lock", False)
+                sctl.set_ext_toggle("win_key_lock", False)
+                self.assertEqual((ext / "win_key_lock").read_text().strip(), "0")
                 with self.assertRaises(HardwareUnsupportedError):
                     sctl.set_ext_toggle("touchpad_lock", False)
 
@@ -1164,7 +1164,7 @@ class GuiTests(unittest.TestCase):
         ]
         dummy_snap.gpu.power_limit_writable = False
         dummy_snap.gpu.wmi_limits_supported = False
-        dummy_snap.system.win_key_lock_supported = False
+        dummy_snap.system.win_key_lock_supported = True
         dummy_snap.system.touchpad_lock_supported = False
 
         app = LegionGuiApp()
@@ -1186,7 +1186,7 @@ class GuiTests(unittest.TestCase):
                 # Unsupported VBIOS / WMI controls are cleanly insensitive instead of throwing or sticking ON
                 self.assertFalse(win.gpu_power_slider.scale.get_sensitive())
                 self.assertFalse(win.gpu_wmi_ctgp.scale.get_sensitive())
-                self.assertFalse(win.sys_winkey_row.switch.get_sensitive())
+                self.assertTrue(win.sys_winkey_row.switch.get_sensitive())
                 self.assertFalse(win.sys_tp_row.switch.get_sensitive())
 
                 # Synchronous _run_async execution check for 1-based fan index and curve point stepper

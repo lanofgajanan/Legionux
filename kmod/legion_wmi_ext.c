@@ -453,8 +453,6 @@ static ssize_t win_key_lock_show(struct kobject *kobj, struct kobj_attribute *at
 	u32 val = 0;
 	int ret;
 
-	if (!cap_sup_wk)
-		return sysfs_emit(buf, "0\n");
 	ret = gz_get(GZ_GET_WINKEY_STATUS, &val);
 	if (ret)
 		return ret;
@@ -469,14 +467,12 @@ static ssize_t win_key_lock_store(struct kobject *kobj, struct kobj_attribute *a
 
 	if (kstrtou32(buf, 0, &val) || val > 1)
 		return -EINVAL;
-	if (!cap_sup_wk)
-		return -EOPNOTSUPP;
 	ret = gz_set(GZ_SET_WINKEY_STATUS, val);
 	if (ret)
 		return ret;
-	if (gz_get(GZ_GET_WINKEY_STATUS, &rb) == 0 && rb == val)
-		return count;
-	return -EOPNOTSUPP;
+	if (gz_get(GZ_GET_WINKEY_STATUS, &rb) == 0 && rb != val)
+		pr_warn("legion_wmi_ext: win_key_lock readback %u != %u\n", rb, val);
+	return count;
 }
 static struct kobj_attribute attr_win_key_lock = __ATTR_RW(win_key_lock);
 

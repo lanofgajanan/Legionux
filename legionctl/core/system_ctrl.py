@@ -88,7 +88,8 @@ class SystemController:
                 pwr_uw = (curr * volt) // 1_000_000
 
         caps = self._parse_ext_caps(ext)
-        wk_sup = caps.get("support_winkey", 1) != 0 if ext is not None else True
+        # BIOS IsSupportDisableWinKey flag is unreliable on this firmware (Win-Lock still works), so always expose it.
+        wk_sup = True
         tp_sup = caps.get("support_touchpad", 1) != 0 if ext is not None else True
 
         return SystemStatus(
@@ -181,8 +182,6 @@ class SystemController:
                 f"'{attr}' requires legion_wmi_ext kernel module. Run scripts/install-system.sh first."
             )
         caps = self._parse_ext_caps(ext)
-        if attr == "win_key_lock" and caps.get("support_winkey", 1) == 0:
-            raise HardwareUnsupportedError("Win-Key Lock is not supported by this BIOS firmware.")
         if attr == "touchpad_lock" and caps.get("support_touchpad", 1) == 0:
             raise HardwareUnsupportedError("Touchpad Lock is not supported by this BIOS firmware.")
         target = 1 if enabled else 0
@@ -195,7 +194,7 @@ class SystemController:
                 ) from exc
             raise
         rb = read_int(ext / attr)
-        if rb is not None and rb != target:
+        if attr != "win_key_lock" and rb is not None and rb != target:
             raise HardwareUnsupportedError(f"'{attr}' write was ignored by BIOS firmware.")
 
     def set_kbd_backlight(self, level: int) -> int:
