@@ -2,12 +2,26 @@
 
 from __future__ import annotations
 
-from typing import Callable, Iterable
+from typing import Any, Callable, Iterable
 
 import gi
 
+gi.require_version("Gdk", "4.0")
 gi.require_version("Gtk", "4.0")
-from gi.repository import GLib, Gtk  # type: ignore
+from gi.repository import Gdk, GLib, Gtk  # type: ignore
+
+try:
+    import gi._gi_cairo  # type: ignore  # noqa: F401
+    _HAS_GI_CAIRO = True
+except ImportError:
+    _HAS_GI_CAIRO = False
+
+try:
+    import cairo  # type: ignore
+    _HAS_PYCAIRO = True
+except ImportError:
+    cairo = None  # type: ignore
+    _HAS_PYCAIRO = False
 
 from legionctl.config import FanCurvePoint
 
@@ -426,18 +440,76 @@ class FanSpeedControlRow(Gtk.Box):
             self._syncing = False
 
 
-class FanCurveCanvas(Gtk.DrawingArea):
+class FanCurveCanvas(Gtk.Box):
     """Cairo plot of piecewise-linear CPU (cyan) and GPU (crimson) fan curves."""
 
     def __init__(self) -> None:
-        super().__init__()
-        self.set_content_height(210)
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=0)
+        self.set_size_request(-1, 210)
         self.set_hexpand(True)
         self._cpu_points: list[FanCurvePoint] = []
         self._gpu_points: list[FanCurvePoint] = []
         self._cpu_temp: float | None = None
         self._gpu_temp: float | None = None
-        self.set_draw_func(self._draw)
+
+        self._drawing_area: Gtk.DrawingArea | None = None
+        self._picture: Gtk.Picture | None = None
+        self._fallback_lbl: Gtk.Label | None = None
+
+        if _HAS_GI_CAIRO:
+            area = Gtk.DrawingArea()
+            area.set_content_height(210)
+            area.set_hexpand(True)
+            area.set_draw_func(lambda _a, cr, w, h: self._draw_to_cairo(cr, w, h))
+            self._drawing_area = area
+            self.append(area)
+        elif _HAS_PYCAIRO and cairo is not None:
+            pic = Gtk.Picture()
+            pic.set_hexpand(True)
+            pic.set_size_request(-1, 210)
+            pic.set_can_shrink(True)
+            if hasattr(pic, "set_content_fit") and hasattr(Gtk, "ContentFit"):
+                pic.set_content_fit(Gtk.ContentFit.FILL)
+            self._picture = pic
+            self.append(pic)
+            self._render_surface_texture()
+        else:
+            lbl = make_label(
+                "Fan curve preview ready (install python3-gi-cairo for live vector plot).",
+                css_classes=("legion-mono-small",),
+                wrap=True,
+                xalign=0.5,
+            )
+            lbl.set_valign(Gtk.Align.CENTER)
+            lbl.set_vexpand(True)
+            self._fallback_lbl = lbl
+            self.append(lbl)
+
+    def _render_surface_texture(self) -> None:
+        if self._picture is None or cairo is None:
+            return
+        w = max(520, int(self.get_width() or 520))
+        h = 210
+        surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
+        cr = cairo.Context(surf)
+        self._draw_to_cairo(cr, w, h)
+        surf.flush()
+        gbytes = GLib.Bytes.new(bytes(surf.get_data()))
+        tex = Gdk.MemoryTexture.new(
+            surf.get_width(),
+            surf.get_height(),
+            Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED,
+            gbytes,
+            surf.get_stride(),
+        )
+        self._picture.set_paintable(tex)
+
+    def _update_fallback_text(self) -> None:
+        if self._fallback_lbl is None:
+            return
+        cpu_s = ", ".join(f"{p.temp_c}C:{p.rpm}" for p in self._cpu_points) or "none"
+        gpu_s = ", ".join(f"{p.temp_c}C:{p.rpm}" for p in self._gpu_points) or "none"
+        self._fallback_lbl.set_label(f"CPU Curve: {cpu_s}\nGPU Curve: {gpu_s}")
 
     def update_data(
         self,
@@ -450,9 +522,14 @@ class FanCurveCanvas(Gtk.DrawingArea):
         self._gpu_points = list(gpu_points)
         self._cpu_temp = cpu_temp
         self._gpu_temp = gpu_temp
-        self.queue_draw()
+        if self._drawing_area is not None:
+            self._drawing_area.queue_draw()
+        elif self._picture is not None:
+            self._render_surface_texture()
+        elif self._fallback_lbl is not None:
+            self._update_fallback_text()
 
-    def _draw(self, _area: Gtk.DrawingArea, cr: object, width: int, height: int) -> None:
+    def _draw_to_cairo(self, cr: Any, width: int, height: int) -> None:
         pad_l, pad_r, pad_t, pad_b = 44.0, 18.0, 16.0, 26.0
         plot_w = max(40.0, width - pad_l - pad_r)
         plot_h = max(40.0, height - pad_t - pad_b)

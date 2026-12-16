@@ -1018,7 +1018,7 @@ def gui(ctx: click.Context) -> None:
         from legionctl.gui import run_gui
     except ImportError as exc:
         raise click.ClickException(
-            f"GTK4 GUI requires PyGObject and GTK4 (python3-gi, gir1.2-gtk-4.0): {exc}"
+            f"GTK4 GUI requires PyGObject, Cairo, and GTK4 (python3-gi, python3-gi-cairo, python3-cairo, gir1.2-gtk-4.0): {exc}"
         ) from exc
 
     run_gui()

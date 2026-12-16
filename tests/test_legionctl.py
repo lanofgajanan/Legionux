@@ -689,6 +689,8 @@ class CliSmokeTests(unittest.TestCase):
             ["help"],
             ["--help"],
             ["--no-update", "--help"],
+            ["tui", "--help"],
+            ["gui", "--help"],
             ["update", "--help"],
             ["fan", "table", "--help"],
             ["fan", "curve", "--help"],
@@ -735,6 +737,118 @@ class CliSmokeTests(unittest.TestCase):
             self.assertEqual(res.exit_code, 0, res.output)
             self.assertEqual(mock_job.call_count, 0)
             self.assertIn("reboot", res.output.lower())
+
+
+class GuiTests(unittest.TestCase):
+    def test_gui_css_canvas_fallback_and_reboot_guard(self) -> None:
+        try:
+            import gi
+
+            gi.require_version("Gtk", "4.0")
+            gi.require_version("Gdk", "4.0")
+            from gi.repository import Gdk, Gtk  # type: ignore
+        except Exception as exc:
+            self.skipTest(f"GTK4 not available: {exc}")
+
+        from legionctl.config import FanCurvePoint
+        from legionctl.core.nvidia_driver import NvidiaDriverStatus
+        import legionctl.gui.widgets as gui_widgets
+        from legionctl.gui.theme import LEGION_DARK_CSS
+        from legionctl.gui.app import LegionGuiApp, LegionMainWindow
+
+        Gtk.init()
+
+        # 1. CSS parses with 0 errors
+        css_errors: list[str] = []
+        provider = Gtk.CssProvider()
+        provider.connect("parsing-error", lambda _p, _s, err: css_errors.append(err.message))
+        provider.load_from_data(LEGION_DARK_CSS.encode("utf-8"))
+        self.assertEqual(css_errors, [])
+
+        # 2. FanCurveCanvas renders cleanly via pycairo MemoryTexture when gi._gi_cairo is absent
+        with mock.patch.object(gui_widgets, "_HAS_GI_CAIRO", False):
+            canvas = gui_widgets.FanCurveCanvas()
+            canvas.update_data(
+                [FanCurvePoint(temp_c=45, rpm=2000), FanCurvePoint(temp_c=85, rpm=5000)],
+                [FanCurvePoint(temp_c=50, rpm=2200), FanCurvePoint(temp_c=80, rpm=4800)],
+                cpu_temp=62.0,
+                gpu_temp=58.0,
+            )
+            self.assertIsNotNone(canvas._picture)
+            paintable = canvas._picture.get_paintable()
+            self.assertIsNotNone(paintable)
+            self.assertGreaterEqual(paintable.get_width(), 520)
+            self.assertEqual(paintable.get_height(), 210)
+
+        # 3. Reboot-pending guard on Update Driver button & download progress rendering
+        dummy_snap = DaemonClientRpcTests()._dummy_snapshot()
+        app = LegionGuiApp()
+        app.register(None)
+        with mock.patch("legionctl.gui.app.LegionClient") as mock_cli_cls:
+            cli = mock_cli_cls.return_value
+            cli.get_snapshot.return_value = dummy_snap
+            cli.daemon_available.return_value = True
+            cli.get_nvidia_status.return_value = NvidiaDriverStatus.from_dict(
+                {
+                    "installed_package": "nvidia-driver-620-open",
+                    "installed_branch": "620-open",
+                    "installed_version": "620.73.04-0ubuntu0.26.04.1",
+                    "loaded_version": "595.112.07",
+                    "update_available": False,
+                    "reboot_required": True,
+                }
+            )
+            cli.get_nvidia_job_status.return_value = {"state": "idle", "percent": 0.0}
+            cli.run_nvidia_job.return_value = {"job_id": "g1", "state": "running", "action": "update", "percent": 0.0}
+
+            win = LegionMainWindow(app)
+            try:
+                nv_reboot = cli.get_nvidia_status.return_value
+                win._apply_nvidia_status(nv_reboot)
+                self.assertEqual(win.nv_update_btn.get_label(), "Installed (Reboot Required)")
+
+                with mock.patch.object(win, "_show_info_dialog") as mock_dlg:
+                    win._on_nv_update_clicked()
+                    self.assertEqual(cli.run_nvidia_job.call_count, 0)
+                    self.assertEqual(mock_dlg.call_count, 1)
+                    self.assertIn("Reboot Required", mock_dlg.call_args[0][0])
+
+                win._apply_nv_job(
+                    {
+                        "state": "running",
+                        "action": "update",
+                        "percent": 42.0,
+                        "phase": "Downloading packages",
+                        "installed_driver": "nvidia-driver-595-open",
+                        "target_driver": "nvidia-driver-620-open",
+                        "download_text": "168.0 MB / 400.0 MB (42%) @ 22.0 MB/s",
+                        "elapsed_s": 7.5,
+                    }
+                )
+                lbl = win.nv_job_lbl.get_label()
+                self.assertIn("400.0 MB", lbl)
+                self.assertIn("nvidia-driver-620-open", lbl)
+
+                nv_avail = NvidiaDriverStatus.from_dict(
+                    {
+                        "installed_package": "nvidia-driver-595-open",
+                        "installed_branch": "595-open",
+                        "installed_version": "595.112.07",
+                        "loaded_version": "595.112.07",
+                        "candidate_version": "595.120.00",
+                        "update_available": True,
+                        "reboot_required": False,
+                    }
+                )
+                win._apply_nvidia_status(nv_avail)
+                self.assertIn("Update ->", win.nv_update_btn.get_label())
+                with mock.patch.object(win, "_start_nv_job") as mock_start:
+                    win._on_nv_update_clicked()
+                    mock_start.assert_called_once_with(
+                        "update", {"latest": False}, "Checking / updating NVIDIA driver..."
+                    )
+            finally:
+                win.close()
 
 
 if __name__ == "__main__":

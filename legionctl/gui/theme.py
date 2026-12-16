@@ -341,8 +341,25 @@ scale slider {
     background-color: #F1F5F9;
     border: 2px solid #22D3EE;
     border-radius: 999px;
-    min-width: 14px;
-    min-height: 14px;
+    min-width: 18px;
+    min-height: 18px;
+    margin: -6px;
+}
+
+scrollbar trough {
+    background-color: #0D1118;
+    border-radius: 999px;
+}
+scrollbar slider {
+    background-color: #38465C;
+    border: 0px solid transparent;
+    border-radius: 999px;
+    min-width: 8px;
+    min-height: 8px;
+    margin: 2px;
+}
+scrollbar slider:hover {
+    background-color: #4B5D7A;
 }
 
 progressbar trough {

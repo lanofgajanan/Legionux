@@ -775,8 +775,8 @@ class LegionMainWindow(Gtk.ApplicationWindow):
 
         btn_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         self.nv_update_btn = make_button(
-            "Update Driver",
-            lambda _b: self._start_nv_job("update", {"latest": False}, "Checking / updating NVIDIA driver..."),
+            "Check for Updates",
+            self._on_nv_update_clicked,
             variant="primary",
         )
         self.nv_rollback_btn = make_button(
@@ -807,7 +807,11 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         self.nv_watchdog_row = ToggleRow(
             "Crash Recovery Watchdog",
             "Detect Xid 79 / fallen off bus without waking RTD3",
-            lambda en: self._run_async(f"Crash Watchdog -> {'ON' if en else 'OFF'}", lambda: self.client.set_nvidia_watchdog(en)),
+            lambda en: self._run_async(
+                f"Crash Watchdog -> {'ON' if en else 'OFF'}",
+                lambda: self.client.set_nvidia_watchdog(en),
+                refresh_nv=True,
+            ),
         )
         prime_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         prime_row.add_css_class("legion-row")
@@ -816,7 +820,11 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         for pmode in ("on-demand", "nvidia", "intel"):
             b = make_button(
                 pmode,
-                lambda _b, m=pmode: self._run_async(f"PRIME -> {m} (reboot required)", lambda: self.client.set_nvidia_prime(m)),
+                lambda _b, m=pmode: self._run_async(
+                    f"PRIME -> {m} (reboot required)",
+                    lambda: self.client.set_nvidia_prime(m),
+                    refresh_nv=True,
+                ),
                 css_class="legion-pill",
             )
             self._prime_btns[pmode] = b
@@ -833,12 +841,20 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         self.nv_boost_row = ToggleRow(
             "Notebook Dynamic Boost (nvidia-powerd)",
             "Share thermal headroom between CPU & GPU",
-            lambda en: self._run_async(f"Dynamic Boost -> {'ON' if en else 'OFF'}", lambda: self.client.set_nvidia_boost(en)),
+            lambda en: self._run_async(
+                f"Dynamic Boost -> {'ON' if en else 'OFF'}",
+                lambda: self.client.set_nvidia_boost(en),
+                refresh_nv=True,
+            ),
         )
         self.nv_persist_row = ToggleRow(
             "NVML Persistence Mode",
             "Keep NVIDIA driver initialized between workloads",
-            lambda en: self._run_async(f"Persistence Mode -> {'ON' if en else 'OFF'}", lambda: self.client.set_nvidia_persistence(en)),
+            lambda en: self._run_async(
+                f"Persistence Mode -> {'ON' if en else 'OFF'}",
+                lambda: self.client.set_nvidia_persistence(en),
+                refresh_nv=True,
+            ),
         )
         self.nv_s0ix_row = ToggleRow(
             "S0ix Modern Standby (Reboot)",
@@ -871,13 +887,18 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         else:
             self.toast_box.remove_css_class("err")
 
-    def _run_async(self, label: str, fn: Callable[[], Any]) -> None:
+    def _run_async(self, label: str, fn: Callable[[], Any], *, refresh_nv: bool = False) -> None:
         def _worker() -> None:
             try:
                 fn()
                 snap = self.client.get_snapshot()
                 dup = snap.daemon_running or self.client.daemon_available()
                 GLib.idle_add(self._apply_snapshot, snap, dup)
+                if refresh_nv:
+                    nv = self.client.get_nvidia_status(fast=True)
+                    with self._lock:
+                        self._nv_status = nv
+                    GLib.idle_add(self._apply_nvidia_status, nv)
                 GLib.idle_add(self._set_toast, label, False)
             except Exception as exc:
                 GLib.idle_add(self._set_toast, str(exc), True)
@@ -1009,9 +1030,60 @@ class LegionMainWindow(Gtk.ApplicationWindow):
 
         threading.Thread(target=_worker, daemon=True).start()
 
+    @staticmethod
+    def _is_nv_update_reboot_pending(nv: NvidiaDriverStatus | None, nv_job: dict[str, Any] | None) -> bool:
+        if nv and nv.update_available:
+            return False
+        if nv is not None and nv.reboot_required:
+            return True
+        if (
+            nv_job
+            and nv_job.get("state") == "ok"
+            and nv_job.get("action") in ("update", "install", "rollback")
+            and bool((nv_job.get("result") or {}).get("reboot_required"))
+        ):
+            return True
+        return False
+
+    def _show_info_dialog(self, title: str, detail: str) -> None:
+        try:
+            dlg = Gtk.AlertDialog(message=title, detail=detail, buttons=["OK"])
+            dlg.show(self)
+        except Exception:
+            self._set_toast(f"{title}: {detail}", False)
+
+    def _on_nv_update_clicked(self, _btn: Gtk.Button | None = None) -> None:
+        with self._lock:
+            nv = self._nv_status
+            nv_job = self._nv_job
+            running_id = self._nv_job_id
+        if running_id or (nv_job and nv_job.get("state") == "running"):
+            self._set_toast("An NVIDIA driver job is already running — watch the progress bar.", True)
+            return
+        if self._is_nv_update_reboot_pending(nv, nv_job):
+            drv_s = (
+                f"{(nv.installed_branch or nv.installed_package) if nv else 'NVIDIA driver'} "
+                f"({nv.installed_version if nv and nv.installed_version else 'installed'})"
+            )
+            if nv and nv.loaded_version and nv.installed_version and not nv.installed_version.startswith(nv.loaded_version):
+                loaded_detail = f"Currently loaded kernel module: {nv.loaded_version}."
+            else:
+                loaded_detail = "Driver update is installed and awaiting boot verification."
+            self._set_toast(f"Update already installed ({drv_s}) — REBOOT REQUIRED to apply.", False)
+            self._show_info_dialog(
+                "Update Already Installed — Reboot Required",
+                f"NVIDIA driver {drv_s} is already installed.\n{loaded_detail}\nPlease reboot your system to apply the update.",
+            )
+            return
+        self._start_nv_job("update", {"latest": False}, "Checking / updating NVIDIA driver...")
+
     def _toggle_nv_hold(self) -> None:
         held = bool(self._nv_status and self._nv_status.held_packages)
-        self._run_async(f"NVIDIA APT Hold -> {'HELD' if not held else 'UNHELD'}", lambda: self.client.set_nvidia_hold(not held))
+        self._run_async(
+            f"NVIDIA APT Hold -> {'HELD' if not held else 'UNHELD'}",
+            lambda: self.client.set_nvidia_hold(not held),
+            refresh_nv=True,
+        )
 
     def _toggle_safe_mode(self, enabled: bool) -> None:
         act = "safe_mode_on" if enabled else "safe_mode_off"
@@ -1022,15 +1094,23 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         self._clk_cap_idx = (self._clk_cap_idx + delta) % len(caps)
         cap = caps[self._clk_cap_idx]
         if cap is None:
-            self._run_async("GPU Clocks unlocked", lambda: self.client.set_nvidia_clocks(reset=True))
+            self._run_async("GPU Clocks unlocked", lambda: self.client.set_nvidia_clocks(reset=True), refresh_nv=True)
         else:
-            self._run_async(f"GPU Clock cap -> 210..{cap} MHz", lambda: self.client.set_nvidia_clocks(min_mhz=210, max_mhz=cap))
+            self._run_async(
+                f"GPU Clock cap -> 210..{cap} MHz",
+                lambda: self.client.set_nvidia_clocks(min_mhz=210, max_mhz=cap),
+                refresh_nv=True,
+            )
 
     def _cycle_rtd3(self, delta: int) -> None:
         modes = ["off", "coarse", "fine", "s0ix"]
         cur = 2
-        if self._nv_status and self._nv_status.configured_modprobe.dynamic_power_management is not None:
-            cur = int(self._nv_status.configured_modprobe.dynamic_power_management)
+        if self._nv_status:
+            mp_val = self._nv_status.configured_modprobe.dynamic_power_management
+            if mp_val is not None:
+                cur = int(mp_val)
+            else:
+                cur = int(self._nv_status.live_params.get("DynamicPowerManagement", 2))
         nxt = modes[(cur + delta) % len(modes)]
         self._start_nv_job("modprobe_update", {"dynamic_power_management": nxt}, f"Applying RTD3={nxt}...")
 
@@ -1043,6 +1123,7 @@ class LegionMainWindow(Gtk.ApplicationWindow):
             now = time.monotonic()
             with self._lock:
                 job_id = self._nv_job_id
+                prev_running = bool(self._nv_job and self._nv_job.get("state") == "running")
                 force_nv = self._force_nv_refresh
                 need_nv = self._nv_status is None
                 active_view = self._active_view
@@ -1056,16 +1137,66 @@ class LegionMainWindow(Gtk.ApplicationWindow):
                     pass
                 last_snap = time.monotonic()
 
-            if job_id or (active_view == "nvidia" and now - last_job >= 0.5):
+            if job_id or prev_running or (active_view == "nvidia" and now - last_job >= 0.5):
                 try:
                     jst = self.client.get_nvidia_job_status(job_id=job_id, since=0)
+                    jstate = jst.get("state")
+                    was_tracking = bool(job_id or prev_running)
                     with self._lock:
                         self._nv_job = jst
-                        if jst.get("state") in ("ok", "failed", "idle"):
-                            if self._nv_job_id and jst.get("state") in ("ok", "failed"):
+                        if jstate in ("ok", "failed", "idle"):
+                            if was_tracking and jstate in ("ok", "failed"):
                                 self._force_nv_refresh = True
                             self._nv_job_id = None
+                        elif jstate == "running":
+                            self._nv_job_id = jst.get("job_id")
                     GLib.idle_add(self._apply_nv_job, jst)
+                    if was_tracking and jstate == "ok":
+                        act = jst.get("action")
+                        res = jst.get("result") or {}
+                        if act in ("update", "install", "rollback"):
+                            drv_name = (
+                                f"{res.get('branch') or res.get('package') or 'NVIDIA driver'} "
+                                f"({res.get('version') or 'latest'})"
+                            )
+                            if res.get("already_up_to_date") and res.get("reboot_required"):
+                                GLib.idle_add(
+                                    self._set_toast,
+                                    f"Update already installed: {drv_name} — REBOOT REQUIRED.",
+                                    False,
+                                )
+                                GLib.idle_add(
+                                    self._show_info_dialog,
+                                    "Update Already Installed — Reboot Required",
+                                    f"{drv_name} is already installed.\nPlease reboot Ubuntu to finish loading the updated driver.",
+                                )
+                            elif res.get("already_up_to_date"):
+                                GLib.idle_add(
+                                    self._set_toast,
+                                    f"{drv_name} is already up to date (no reboot needed).",
+                                    False,
+                                )
+                            elif res.get("reboot_required", True):
+                                GLib.idle_add(
+                                    self._set_toast,
+                                    f"Installed {drv_name} — REBOOT REQUIRED to activate updated driver.",
+                                    False,
+                                )
+                                GLib.idle_add(
+                                    self._show_info_dialog,
+                                    "Update Installed — Reboot Required",
+                                    f"Installed {drv_name}.\nPlease reboot Ubuntu to activate the updated kernel module.",
+                                )
+                        elif res.get("reboot_required"):
+                            GLib.idle_add(self._set_toast, f"NVIDIA {act} completed (reboot required).", False)
+                        else:
+                            GLib.idle_add(self._set_toast, f"NVIDIA {act} completed.", False)
+                    elif was_tracking and jstate == "failed":
+                        GLib.idle_add(
+                            self._set_toast,
+                            f"NVIDIA {jst.get('action')} failed: {jst.get('error')}",
+                            True,
+                        )
                 except Exception:
                     pass
                 last_job = time.monotonic()
@@ -1268,6 +1399,19 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         self.nv_hold_btn.set_label(f"APT Pin: {'HELD' if nv.held_packages else 'UNHELD'}")
         self.nv_rollback_btn.set_label(f"Rollback ({nv.last_rollback_target or 'prev'})")
 
+        with self._lock:
+            nv_job = dict(self._nv_job) if self._nv_job else None
+        running = bool(nv_job and nv_job.get("state") == "running")
+        if running:
+            self.nv_update_btn.set_label("Updating...")
+        elif nv.update_available:
+            self.nv_update_btn.set_label(f"Update -> {nv.candidate_version or nv.latest_branch}")
+        elif self._is_nv_update_reboot_pending(nv, nv_job):
+            self.nv_update_btn.set_label("Installed (Reboot Required)")
+        else:
+            self.nv_update_btn.set_label("Check for Updates")
+        self.nv_update_btn.set_sensitive(not running)
+
         self.nv_safemode_row.set_state(sm.safe_mode_active)
         self.nv_watchdog_row.set_state(sm.watchdog_enabled)
         for pmode, btn in self._prime_btns.items():
@@ -1293,15 +1437,40 @@ class LegionMainWindow(Gtk.ApplicationWindow):
 
     def _apply_nv_job(self, jst: dict[str, Any]) -> bool:
         state = jst.get("state")
+        running = state == "running"
+        self.nv_update_btn.set_sensitive(not running)
         if state in ("running", "failed") or (state == "ok" and self._active_view == "nvidia"):
             self.nv_job_box.set_visible(True)
             pct = float(jst.get("percent") or 0.0)
             self.nv_job_bar.set_fraction(max(0.0, min(1.0, pct / 100.0)))
             self.nv_job_pct_lbl.set_label(f"{pct:.0f}%")
+            drv_from = jst.get("installed_driver") or (self._nv_status.installed_package if self._nv_status else None)
+            drv_to = jst.get("target_driver")
+            arrow = f" ({drv_from or 'none'} -> {drv_to})" if drv_to else ""
             phase = jst.get("error") if state == "failed" else (jst.get("phase") or state)
-            self.nv_job_lbl.set_label(f"JOB [{jst.get('action')}] • {phase}")
+            parts = [f"JOB [{jst.get('action')}{arrow}]", str(phase)]
+            if jst.get("download_text"):
+                dl_s = str(jst.get("download_text"))
+                if jst.get("download_speed_text") and "@" not in dl_s:
+                    dl_s += f" @ {jst.get('download_speed_text')}"
+                parts.append(dl_s)
+            elif jst.get("current_item"):
+                parts.append(str(jst.get("current_item")))
+            el = jst.get("elapsed_s")
+            if isinstance(el, (int, float)):
+                parts.append(f"{el:.1f}s")
+            self.nv_job_lbl.set_label(" • ".join(parts))
         else:
             self.nv_job_box.set_visible(False)
+        if running:
+            self.nv_update_btn.set_label("Updating...")
+        elif self._nv_status is not None:
+            if self._nv_status.update_available:
+                self.nv_update_btn.set_label(f"Update -> {self._nv_status.candidate_version or self._nv_status.latest_branch}")
+            elif self._is_nv_update_reboot_pending(self._nv_status, jst):
+                self.nv_update_btn.set_label("Installed (Reboot Required)")
+            else:
+                self.nv_update_btn.set_label("Check for Updates")
         return False
 
 
