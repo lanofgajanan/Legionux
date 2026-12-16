@@ -1008,6 +1008,22 @@ def tui(ctx: click.Context) -> None:
     run_tui()
 
 
+@main.command()
+@click.pass_context
+def gui(ctx: click.Context) -> None:
+    """Launch the interactive LegionCtl GTK4 desktop GUI."""
+    no_update = bool((ctx.obj or {}).get("no_update", False))
+    _ensure_installed_interactive(no_update, reexec_args=["gui"])
+    try:
+        from legionctl.gui import run_gui
+    except ImportError as exc:
+        raise click.ClickException(
+            f"GTK4 GUI requires PyGObject and GTK4 (python3-gi, gir1.2-gtk-4.0): {exc}"
+        ) from exc
+
+    run_gui()
+
+
 @main.command("update")
 @click.option("--verbose", is_flag=True, help="Show detailed build and installation output.")
 def update_cmd(verbose: bool) -> None:

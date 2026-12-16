@@ -1,0 +1,540 @@
+"""Reusable GTK4 widgets for LegionCtl matching the Figma component library."""
+
+from __future__ import annotations
+
+from typing import Callable, Iterable
+
+import gi
+
+gi.require_version("Gtk", "4.0")
+from gi.repository import GLib, Gtk  # type: ignore
+
+from legionctl.config import FanCurvePoint
+
+
+def make_label(
+    text: str,
+    *,
+    css_classes: Iterable[str] = (),
+    xalign: float = 0.0,
+    wrap: bool = False,
+    hexpand: bool = False,
+) -> Gtk.Label:
+    lbl = Gtk.Label(label=text)
+    lbl.set_xalign(xalign)
+    lbl.set_wrap(wrap)
+    lbl.set_hexpand(hexpand)
+    for cls in css_classes:
+        lbl.add_css_class(cls)
+    return lbl
+
+
+def make_badge(text: str, tone: str = "neutral") -> Gtk.Label:
+    lbl = make_label(text, css_classes=("legion-badge", tone), xalign=0.5)
+    return lbl
+
+
+def set_badge(badge: Gtk.Label, text: str, tone: str) -> None:
+    badge.set_label(text)
+    for old in ("ok", "warn", "danger", "info", "neutral"):
+        badge.remove_css_class(old)
+    badge.add_css_class(tone)
+
+
+def make_button(
+    label: str,
+    on_click: Callable[[Gtk.Button], None] | None = None,
+    *,
+    variant: str = "secondary",
+    css_class: str = "legion-btn",
+) -> Gtk.Button:
+    btn = Gtk.Button(label=label)
+    btn.add_css_class(css_class)
+    if variant in ("primary", "danger", "active", "legion"):
+        btn.add_css_class(variant)
+    if on_click is not None:
+        btn.connect("clicked", on_click)
+    return btn
+
+
+def make_card(
+    title: str,
+    subtitle: str | None = None,
+    trailing: Gtk.Widget | None = None,
+    *,
+    spacing: int = 12,
+) -> tuple[Gtk.Box, Gtk.Box]:
+    """Create a styled card container and return ``(card_box, content_box)``."""
+    card = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=spacing)
+    card.add_css_class("legion-card")
+
+    hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+    hdr.set_valign(Gtk.Align.CENTER)
+
+    tcol = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+    tcol.set_hexpand(True)
+    tcol.append(make_label(title, css_classes=("legion-section-title",)))
+    if subtitle:
+        tcol.append(make_label(subtitle, css_classes=("legion-caption",), wrap=True))
+    hdr.append(tcol)
+
+    if trailing is not None:
+        hdr.append(trailing)
+
+    card.append(hdr)
+    return card, card
+
+
+class KpiCard(Gtk.Box):
+    """Compact telemetry card with KPI value, meter bar, and subtext."""
+
+    def __init__(self, label: str, accent: str = "cyan") -> None:
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=7)
+        self.add_css_class("legion-kpi-card")
+        self.set_hexpand(True)
+
+        self.title_lbl = make_label(label, css_classes=("legion-muted",))
+        self.value_lbl = make_label("--", css_classes=("legion-mono-kpi",))
+        self.bar = Gtk.ProgressBar()
+        self.bar.set_fraction(0.0)
+        if accent != "cyan":
+            self.bar.add_css_class(accent)
+        self.sub_lbl = make_label("--", css_classes=("legion-mono-small",), wrap=True)
+
+        self.append(self.title_lbl)
+        self.append(self.value_lbl)
+        self.append(self.bar)
+        self.append(self.sub_lbl)
+
+    def update_values(self, value: str, subtext: str, fraction: float) -> None:
+        self.value_lbl.set_label(value)
+        self.sub_lbl.set_label(subtext)
+        self.bar.set_fraction(max(0.0, min(1.0, fraction)))
+
+
+class ToggleRow(Gtk.Box):
+    """Settings row with title, description, and a guarded Gtk.Switch."""
+
+    def __init__(
+        self,
+        title: str,
+        description: str,
+        on_toggle: Callable[[bool], None],
+    ) -> None:
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        self.add_css_class("legion-row")
+        self._on_toggle = on_toggle
+        self._syncing = False
+
+        tcol = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        tcol.set_hexpand(True)
+        tcol.set_valign(Gtk.Align.CENTER)
+        self.title_lbl = make_label(title, css_classes=("legion-row-title",))
+        self.desc_lbl = make_label(description, css_classes=("legion-caption",), wrap=True)
+        tcol.append(self.title_lbl)
+        tcol.append(self.desc_lbl)
+
+        self.switch = Gtk.Switch()
+        self.switch.set_valign(Gtk.Align.CENTER)
+        self.switch.connect("notify::active", self._handle_notify)
+
+        self.append(tcol)
+        self.append(self.switch)
+
+    def _handle_notify(self, sw: Gtk.Switch, _pspec: object) -> None:
+        if self._syncing:
+            return
+        self._on_toggle(bool(sw.get_active()))
+
+    def set_state(self, active: bool | None, *, sensitive: bool = True, desc: str | None = None) -> None:
+        self._syncing = True
+        try:
+            self.switch.set_active(bool(active))
+            self.switch.set_sensitive(sensitive and active is not None)
+            if desc is not None:
+                self.desc_lbl.set_label(desc)
+        finally:
+            self._syncing = False
+
+
+class SliderRow(Gtk.Box):
+    """Settings row with title, mono value readout, Gtk.Scale, and range caption."""
+
+    def __init__(
+        self,
+        title: str,
+        min_val: float,
+        max_val: float,
+        step: float,
+        unit: str,
+        range_caption: str,
+        on_commit: Callable[[int], None],
+        *,
+        accent: str = "cyan",
+        prefix: str = "",
+    ) -> None:
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.add_css_class("legion-row")
+        self._unit = unit
+        self._prefix = prefix
+        self._on_commit = on_commit
+        self._syncing = False
+        self._debounce_id: int | None = None
+
+        top = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.title_lbl = make_label(title, css_classes=("legion-row-title",), hexpand=True)
+        self.val_lbl = make_label("--", css_classes=("legion-mono-val",), xalign=1.0)
+        top.append(self.title_lbl)
+        top.append(self.val_lbl)
+
+        self.adj = Gtk.Adjustment(
+            value=min_val,
+            lower=min_val,
+            upper=max_val,
+            step_increment=step,
+            page_increment=step * 2,
+        )
+        self.scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.adj)
+        self.scale.set_draw_value(False)
+        self.scale.set_hexpand(True)
+        if accent != "cyan":
+            self.scale.add_css_class(f"legion-{accent}")
+        self.scale.connect("value-changed", self._on_value_changed)
+
+        self.caption_lbl = make_label(range_caption, css_classes=("legion-muted",))
+
+        self.append(top)
+        self.append(self.scale)
+        self.append(self.caption_lbl)
+
+    def _format_val(self, v: float) -> str:
+        iv = int(round(v))
+        return f"{self._prefix}{iv} {self._unit}".strip()
+
+    def _on_value_changed(self, scale: Gtk.Scale) -> None:
+        val = int(round(scale.get_value()))
+        self.val_lbl.set_label(self._format_val(val))
+        if self._syncing:
+            return
+        if self._debounce_id is not None:
+            GLib.source_remove(self._debounce_id)
+        self._debounce_id = GLib.timeout_add(180, self._fire_commit, val)
+
+    def _fire_commit(self, val: int) -> bool:
+        self._debounce_id = None
+        self._on_commit(val)
+        return False
+
+    def set_value(
+        self,
+        val: float | None,
+        *,
+        min_val: float | None = None,
+        max_val: float | None = None,
+        sensitive: bool = True,
+    ) -> None:
+        self._syncing = True
+        try:
+            if min_val is not None:
+                self.adj.set_lower(min_val)
+            if max_val is not None:
+                self.adj.set_upper(max_val)
+            self.scale.set_sensitive(sensitive)
+            if val is not None:
+                self.adj.set_value(val)
+                self.val_lbl.set_label(self._format_val(val))
+            else:
+                self.val_lbl.set_label("n/a")
+        finally:
+            self._syncing = False
+
+
+class SelectorRow(Gtk.Box):
+    """Settings row with title, subtitle, and < value > stepper buttons."""
+
+    def __init__(
+        self,
+        title: str,
+        description: str,
+        on_step: Callable[[int], None],
+    ) -> None:
+        super().__init__(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        self.add_css_class("legion-row")
+
+        tcol = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        tcol.set_hexpand(True)
+        tcol.set_valign(Gtk.Align.CENTER)
+        self.title_lbl = make_label(title, css_classes=("legion-row-title",))
+        self.desc_lbl = make_label(description, css_classes=("legion-caption",), wrap=True)
+        tcol.append(self.title_lbl)
+        tcol.append(self.desc_lbl)
+
+        ctrl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        ctrl.set_valign(Gtk.Align.CENTER)
+        self.prev_btn = make_button("‹", lambda _b: on_step(-1), css_class="legion-step-btn")
+        self.val_lbl = make_label("--", css_classes=("legion-mono-val",), xalign=0.5)
+        self.val_lbl.set_size_request(116, -1)
+        self.next_btn = make_button("›", lambda _b: on_step(+1), css_class="legion-step-btn")
+
+        ctrl.append(self.prev_btn)
+        ctrl.append(self.val_lbl)
+        ctrl.append(self.next_btn)
+
+        self.append(tcol)
+        self.append(ctrl)
+
+    def set_value(self, value: str, *, sensitive: bool = True, desc: str | None = None) -> None:
+        self.val_lbl.set_label(value)
+        self.prev_btn.set_sensitive(sensitive)
+        self.next_btn.set_sensitive(sensitive)
+        if desc is not None:
+            self.desc_lbl.set_label(desc)
+
+
+class FanSpeedControlRow(Gtk.Box):
+    """Interactive fan channel row: -200/+200 steppers, RPM slider, Auto & quick presets."""
+
+    PRESETS = (2200, 3000, 3600, 4600, 5400)
+
+    def __init__(
+        self,
+        title: str,
+        on_set_rpm: Callable[[int], None],
+        on_auto: Callable[[], None],
+        *,
+        accent: str = "cyan",
+    ) -> None:
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=8)
+        self.add_css_class("legion-row")
+        self._on_set_rpm = on_set_rpm
+        self._on_auto = on_auto
+        self._syncing = False
+        self._debounce_id: int | None = None
+        self._min_rpm = 1800
+        self._max_rpm = 5400
+        self._current_target = 3000
+
+        # Header: Channel title + Live RPM badge + Target RPM
+        hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
+        self.title_lbl = make_label(title, css_classes=("legion-row-title",), hexpand=True)
+        self.live_badge = make_badge("NOW: -- RPM", "neutral")
+        self.target_lbl = make_label("Auto", css_classes=("legion-mono-val",), xalign=1.0)
+        hdr.append(self.title_lbl)
+        hdr.append(self.live_badge)
+        hdr.append(self.target_lbl)
+
+        # Slider
+        self.adj = Gtk.Adjustment(
+            value=3000,
+            lower=1800,
+            upper=5400,
+            step_increment=200,
+            page_increment=400,
+        )
+        self.scale = Gtk.Scale(orientation=Gtk.Orientation.HORIZONTAL, adjustment=self.adj)
+        self.scale.set_draw_value(False)
+        self.scale.set_hexpand(True)
+        if accent != "cyan":
+            self.scale.add_css_class(f"legion-{accent}")
+        self.scale.connect("value-changed", self._on_scale_changed)
+
+        # Interactive Controls Row: -200 | +200 | Auto | Quick RPM presets
+        ctrl = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
+        self.dec_btn = make_button("-200", lambda _b: self._nudge(-200), css_class="legion-step-btn")
+        self.inc_btn = make_button("+200", lambda _b: self._nudge(+200), css_class="legion-step-btn")
+        self.auto_btn = make_button("Auto", lambda _b: self._on_auto(), css_class="legion-pill")
+        ctrl.append(self.dec_btn)
+        ctrl.append(self.inc_btn)
+        ctrl.append(self.auto_btn)
+
+        spacer = Gtk.Box()
+        spacer.set_hexpand(True)
+        ctrl.append(spacer)
+
+        self._preset_btns: dict[int, Gtk.Button] = {}
+        for rpm in self.PRESETS:
+            b = make_button(f"{rpm}", lambda _b, r=rpm: self._commit(r), css_class="legion-pill")
+            self._preset_btns[rpm] = b
+            ctrl.append(b)
+
+        self.append(hdr)
+        self.append(self.scale)
+        self.append(ctrl)
+
+    def _nudge(self, delta: int) -> None:
+        nxt = max(self._min_rpm, min(self._max_rpm, self._current_target + delta))
+        self._commit(nxt)
+
+    def _commit(self, rpm: int) -> None:
+        self._current_target = rpm
+        self._on_set_rpm(rpm)
+
+    def _on_scale_changed(self, scale: Gtk.Scale) -> None:
+        val = int(round(scale.get_value() / 100.0) * 100)
+        self.target_lbl.set_label(f"{val:,} RPM")
+        if self._syncing:
+            return
+        if self._debounce_id is not None:
+            GLib.source_remove(self._debounce_id)
+        self._debounce_id = GLib.timeout_add(180, self._fire_scale, val)
+
+    def _fire_scale(self, val: int) -> bool:
+        self._debounce_id = None
+        self._commit(val)
+        return False
+
+    def update_channel(
+        self,
+        *,
+        rpm: int | None,
+        target_rpm: int | None,
+        min_rpm: int | None,
+        max_rpm: int | None,
+        sensitive: bool = True,
+    ) -> None:
+        self._syncing = True
+        try:
+            self._min_rpm = min_rpm or 1800
+            self._max_rpm = max_rpm or 5400
+            self.adj.set_lower(self._min_rpm)
+            self.adj.set_upper(self._max_rpm)
+
+            live_txt = f"NOW: {rpm:,} RPM" if rpm is not None else "NOW: -- RPM"
+            set_badge(self.live_badge, live_txt, "info" if rpm else "neutral")
+
+            if target_rpm:
+                self._current_target = target_rpm
+                self.target_lbl.set_label(f"Target: {target_rpm:,} RPM")
+                self.adj.set_value(target_rpm)
+                self.auto_btn.remove_css_class("active")
+            else:
+                self._current_target = rpm or 3000
+                self.target_lbl.set_label("Mode: Auto")
+                self.adj.set_value(max(self._min_rpm, min(self._max_rpm, self._current_target)))
+                self.auto_btn.add_css_class("active")
+
+            for preset_rpm, btn in self._preset_btns.items():
+                if target_rpm == preset_rpm:
+                    btn.add_css_class("active")
+                else:
+                    btn.remove_css_class("active")
+                btn.set_sensitive(sensitive)
+
+            for w in (self.scale, self.dec_btn, self.inc_btn, self.auto_btn):
+                w.set_sensitive(sensitive)
+        finally:
+            self._syncing = False
+
+
+class FanCurveCanvas(Gtk.DrawingArea):
+    """Cairo plot of piecewise-linear CPU (cyan) and GPU (crimson) fan curves."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.set_content_height(210)
+        self.set_hexpand(True)
+        self._cpu_points: list[FanCurvePoint] = []
+        self._gpu_points: list[FanCurvePoint] = []
+        self._cpu_temp: float | None = None
+        self._gpu_temp: float | None = None
+        self.set_draw_func(self._draw)
+
+    def update_data(
+        self,
+        cpu_points: list[FanCurvePoint],
+        gpu_points: list[FanCurvePoint],
+        cpu_temp: float | None = None,
+        gpu_temp: float | None = None,
+    ) -> None:
+        self._cpu_points = list(cpu_points)
+        self._gpu_points = list(gpu_points)
+        self._cpu_temp = cpu_temp
+        self._gpu_temp = gpu_temp
+        self.queue_draw()
+
+    def _draw(self, _area: Gtk.DrawingArea, cr: object, width: int, height: int) -> None:
+        pad_l, pad_r, pad_t, pad_b = 44.0, 18.0, 16.0, 26.0
+        plot_w = max(40.0, width - pad_l - pad_r)
+        plot_h = max(40.0, height - pad_t - pad_b)
+
+        t_min, t_max = 35.0, 100.0
+        r_min, r_max = 1500.0, 5600.0
+
+        def tx(temp_c: float) -> float:
+            ratio = max(0.0, min(1.0, (temp_c - t_min) / (t_max - t_min)))
+            return pad_l + ratio * plot_w
+
+        def ry(rpm: float) -> float:
+            ratio = max(0.0, min(1.0, (rpm - r_min) / (r_max - r_min)))
+            return pad_t + plot_h - ratio * plot_h
+
+        # Background
+        cr.set_source_rgb(13 / 255, 17 / 255, 24 / 255)
+        cr.rectangle(0, 0, width, height)
+        cr.fill()
+
+        # Horizontal gridlines & RPM labels
+        cr.set_font_size(10)
+        for rpm_tick in (1800, 3000, 4200, 5400):
+            y = ry(rpm_tick)
+            cr.set_source_rgba(38 / 255, 48 / 255, 64 / 255, 0.9)
+            cr.set_line_width(1.0)
+            cr.move_to(pad_l, y)
+            cr.line_to(pad_l + plot_w, y)
+            cr.stroke()
+            cr.set_source_rgb(100 / 255, 116 / 255, 139 / 255)
+            cr.move_to(4, y + 3)
+            cr.show_text(f"{rpm_tick}")
+
+        # X-axis temp labels
+        for temp_tick in (40, 55, 70, 85, 95):
+            x = tx(temp_tick)
+            cr.set_source_rgba(38 / 255, 48 / 255, 64 / 255, 0.5)
+            cr.move_to(x, pad_t)
+            cr.line_to(x, pad_t + plot_h)
+            cr.stroke()
+            cr.set_source_rgb(100 / 255, 116 / 255, 139 / 255)
+            cr.move_to(x - 10, height - 6)
+            cr.show_text(f"{temp_tick}°C")
+
+        def draw_series(pts: list[FanCurvePoint], rgb: tuple[float, float, float]) -> None:
+            if not pts:
+                return
+            cr.set_source_rgb(*rgb)
+            cr.set_line_width(2.5)
+            for idx, pt in enumerate(pts):
+                px, py = tx(pt.temp_c), ry(pt.rpm)
+                if idx == 0:
+                    cr.move_to(px, py)
+                else:
+                    cr.line_to(px, py)
+            cr.stroke()
+
+            for pt in pts:
+                px, py = tx(pt.temp_c), ry(pt.rpm)
+                cr.set_source_rgb(*rgb)
+                cr.arc(px, py, 4.5, 0, 6.2831853)
+                cr.fill()
+                cr.set_source_rgb(10 / 255, 13 / 255, 18 / 255)
+                cr.set_line_width(1.5)
+                cr.arc(px, py, 4.5, 0, 6.2831853)
+                cr.stroke()
+
+        draw_series(self._gpu_points, (225 / 255, 29 / 255, 72 / 255))
+        draw_series(self._cpu_points, (34 / 255, 211 / 255, 238 / 255))
+
+        # Live temperature vertical markers
+        if self._cpu_temp is not None:
+            cx = tx(self._cpu_temp)
+            cr.set_source_rgba(34 / 255, 211 / 255, 238 / 255, 0.55)
+            cr.set_line_width(1.2)
+            cr.move_to(cx, pad_t)
+            cr.line_to(cx, pad_t + plot_h)
+            cr.stroke()
+        if self._gpu_temp is not None:
+            gx = tx(self._gpu_temp)
+            cr.set_source_rgba(225 / 255, 29 / 255, 72 / 255, 0.55)
+            cr.set_line_width(1.2)
+            cr.move_to(gx, pad_t)
+            cr.line_to(gx, pad_t + plot_h)
+            cr.stroke()
