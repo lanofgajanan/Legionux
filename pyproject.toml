@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "legionctl"
-version = "0.2.0"
+version = "0.3.0"
 description = "Hardware control CLI, TUI, daemon, and kernel WMI bridge for Lenovo Legion on Ubuntu"
 requires-python = ">=3.10"
 dependencies = [
