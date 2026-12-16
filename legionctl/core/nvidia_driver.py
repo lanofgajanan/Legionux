@@ -1283,14 +1283,16 @@ class NvidiaDriverController:
                 except Exception as exc:
                     _log(f"Warning resetting WMI MUX: {exc}")
 
-        # Best-effort module unload without disrupting active display
-        for mod in ("nvidia_drm", "nvidia_modeset", "nvidia_uvm", "nvidia"):
-            _run_cmd(["modprobe", "-r", mod], timeout=5)
+        # Skip live `modprobe -r` teardown mid-session: unloading NVIDIA/HDA kernel modules
+        # while the session or PCIe device is active can leave the dGPU PCIe root port in a
+        # partial state and wedge final ACPI/PCIe warm reboot. The modprobe blacklist and
+        # `prime-select intel` cleanly take effect on the next boot.
 
         crashes = self.detect_kernel_crash_events(lines=120)
         state.safe_mode_active = True
         state.safe_mode_reason = reason
         state.activated_at = _now_iso()
+        state.pending_verification = None
         if crashes:
             state.last_crash_events = crashes[-5:]
         self.save_safe_mode_state(state)
@@ -1338,7 +1340,11 @@ class NvidiaDriverController:
         state.safe_mode_active = False
         state.safe_mode_reason = None
         state.activated_at = None
-        state.pending_verification = None
+        state.pending_verification = (
+            {"action": "safe_mode_off", "armed_at": _now_iso()}
+            if target_prime != "intel"
+            else None
+        )
         self.save_safe_mode_state(state)
 
         if update_initramfs and shutil.which("update-initramfs"):

@@ -58,6 +58,7 @@ class LegionDaemon:
         self._last_ac_online: bool | None = None
         self._last_gpu_health_check = 0.0
         self._gpu_crash_strikes = 0
+        self._nvml_ever_healthy = False
         self._driver_job_lock = threading.Lock()
         self._driver_jobs: dict[str, dict[str, Any]] = {}
         self._active_driver_job_id: str | None = None
@@ -139,19 +140,34 @@ class LegionDaemon:
             if sm_state.safe_mode_active or not sm_state.watchdog_enabled:
                 self._gpu_crash_strikes = 0
                 return
+            if sm_state.pending_verification is not None:
+                # Awaiting reboot after driver install, rollback, or safe-mode off.
+                self._gpu_crash_strikes = 0
+                return
             if self.nvidia._get_prime_mode() == "intel":
                 self._gpu_crash_strikes = 0
                 return
             health = self.gpu.check_health()
             if health.ok:
+                if health.module_loaded and health.runtime_power_status != "suspended":
+                    self._nvml_ever_healthy = True
                 self._gpu_crash_strikes = 0
                 return
             crashes = self.nvidia.detect_kernel_crash_events(lines=80)
-            self._gpu_crash_strikes += 1
-            if crashes or self._gpu_crash_strikes >= 3:
-                reason = crashes[-1] if crashes else health.reason
+            if crashes:
+                reason = crashes[-1]
                 print(f"[legionctld] NVIDIA crash watchdog engaging Safe Mode: {reason}", flush=True)
                 self.nvidia.enable_safe_mode(reason, update_initramfs=False)
+                self._gpu_crash_strikes = 0
+                return
+            if self._nvml_ever_healthy and health.module_loaded:
+                self._gpu_crash_strikes += 1
+                if self._gpu_crash_strikes >= 3:
+                    reason = health.reason
+                    print(f"[legionctld] NVIDIA crash watchdog engaging Safe Mode: {reason}", flush=True)
+                    self.nvidia.enable_safe_mode(reason, update_initramfs=False)
+                    self._gpu_crash_strikes = 0
+            else:
                 self._gpu_crash_strikes = 0
         except Exception as exc:
             print(f"[legionctld] NVIDIA watchdog warning: {exc}", flush=True)

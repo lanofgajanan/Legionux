@@ -18,7 +18,7 @@ from legionctl.client import LegionClient
 from legionctl.config import FanCurveConfig, FanCurvePoint, LegionConfig
 from legionctl.core import nvidia_driver, sysfs
 from legionctl.core.fan_curve import FanCurveEngine
-from legionctl.core.gpu import GpuStatus
+from legionctl.core.gpu import GpuHealthStatus, GpuStatus
 from legionctl.core.nvidia_driver import NvidiaDriverController, SafeModeState
 from legionctl.core.power_fan import FanChannelStatus, PowerFanStatus, PowerLimitAttr
 from legionctl.core.system_ctrl import SystemStatus
@@ -382,10 +382,12 @@ class NvidiaDriverTests(unittest.TestCase):
                     self.assertTrue(sm_state.safe_mode_active)
                     self.assertEqual(sm_state.previous_prime_mode, "on-demand")
 
-                    # Disable Safe Mode cleanly restores PRIME & removes blacklist
+                    # Disable Safe Mode cleanly restores PRIME, removes blacklist, and arms reboot verification
                     sm_off = ctl.disable_safe_mode(update_initramfs=False)
                     self.assertFalse(sm_off.safe_mode_active)
                     self.assertFalse(bl_path.exists())
+                    self.assertIsNotNone(sm_off.pending_verification)
+                    self.assertEqual(sm_off.pending_verification.get("action"), "safe_mode_off")
 
                 # 3. Healthy boot clears pending_verification
                 sys_mod.mkdir()
@@ -944,6 +946,118 @@ class GuiTests(unittest.TestCase):
             if shutil.which("desktop-file-validate"):
                 v2 = subprocess.run(["desktop-file-validate", str(installed_desktop)], capture_output=True, text=True)
                 self.assertEqual(v2.returncode, 0, v2.stdout + v2.stderr)
+
+    def test_safe_mode_no_live_modprobe_unload_and_watchdog_guards(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            sm_path = root / "nvidia-safe-mode.json"
+            bl_path = root / "99-legionctl-nvidia-safemode.conf"
+            guard_log = root / "guard.log"
+
+            ctl = NvidiaDriverController()
+            ctl.gpu.find_nvidia_pci_device = mock.Mock(return_value=("0000:01:00.0", "active"))
+
+            with mock.patch.object(nvidia_driver, "SAFE_MODE_STATE_PATH", sm_path), mock.patch.object(
+                nvidia_driver, "SAFEMODE_BLACKLIST_PATH", bl_path
+            ), mock.patch.object(
+                nvidia_driver, "GUARD_LOG_PATH", guard_log
+            ), mock.patch(
+                "legionctl.core.nvidia_driver.os.geteuid", return_value=0
+            ), mock.patch(
+                "legionctl.core.nvidia_driver.find_ext_module", return_value=None
+            ), mock.patch.object(
+                ctl, "detect_kernel_crash_events", return_value=[]
+            ), mock.patch(
+                "legionctl.core.nvidia_driver._run_cmd",
+                return_value=mock.Mock(returncode=0, stdout="on-demand\n", stderr=""),
+            ) as run_cmd_mock:
+                sm = ctl.enable_safe_mode("Test reason", update_initramfs=False)
+                self.assertTrue(sm.safe_mode_active)
+                self.assertIsNone(sm.pending_verification)
+                called_cmds = [call.args[0] for call in run_cmd_mock.call_args_list]
+                self.assertFalse(any(cmd[:2] == ["modprobe", "-r"] for cmd in called_cmds))
+
+            with mock.patch("legionctl.daemon.load_config", return_value=LegionConfig()):
+                daemon = LegionDaemon(socket_path=str(root / "legionctld.sock"))
+
+            daemon.nvidia._get_prime_mode = mock.Mock(return_value="on-demand")
+            daemon.nvidia.enable_safe_mode = mock.Mock()
+            daemon.nvidia.detect_kernel_crash_events = mock.Mock(return_value=[])
+
+            unhealthy_no_mod = GpuHealthStatus(
+                ok=False,
+                pci_present=True,
+                pci_bus_id="0000:01:00.0",
+                runtime_power_status="active",
+                module_loaded=False,
+                error_code=9,
+                reason="NVML failed to initialize or attach to NVIDIA GPU",
+            )
+            unhealthy_with_mod = GpuHealthStatus(
+                ok=False,
+                pci_present=True,
+                pci_bus_id="0000:01:00.0",
+                runtime_power_status="active",
+                module_loaded=True,
+                error_code=15,
+                reason="NVIDIA GPU is lost",
+            )
+            healthy = GpuHealthStatus(
+                ok=True,
+                pci_present=True,
+                pci_bus_id="0000:01:00.0",
+                runtime_power_status="active",
+                module_loaded=True,
+                error_code=0,
+                reason="NVML healthy",
+            )
+
+            # 1. Pending verification pauses watchdog even if NVML cannot attach yet
+            daemon.nvidia.get_safe_mode_state = mock.Mock(
+                return_value=SafeModeState(
+                    safe_mode_active=False,
+                    watchdog_enabled=True,
+                    pending_verification={"action": "safe_mode_off"},
+                )
+            )
+            daemon.gpu.check_health = mock.Mock(return_value=unhealthy_no_mod)
+            for _ in range(4):
+                daemon._check_nvidia_watchdog()
+            daemon.nvidia.enable_safe_mode.assert_not_called()
+
+            # 2. Without pending_verification, if NVML was never healthy and no fatal kernel fault occurred,
+            #    watchdog does not trap user in Safe Mode
+            daemon.nvidia.get_safe_mode_state = mock.Mock(
+                return_value=SafeModeState(safe_mode_active=False, watchdog_enabled=True)
+            )
+            for _ in range(4):
+                daemon._check_nvidia_watchdog()
+            daemon.nvidia.enable_safe_mode.assert_not_called()
+
+            # 3. Once NVML has been healthy in this session, 3 consecutive failures with module loaded engage Safe Mode
+            daemon.gpu.check_health = mock.Mock(return_value=healthy)
+            daemon._check_nvidia_watchdog()
+            self.assertTrue(daemon._nvml_ever_healthy)
+
+            daemon.gpu.check_health = mock.Mock(return_value=unhealthy_with_mod)
+            daemon._check_nvidia_watchdog()
+            daemon._check_nvidia_watchdog()
+            daemon.nvidia.enable_safe_mode.assert_not_called()
+            daemon._check_nvidia_watchdog()
+            daemon.nvidia.enable_safe_mode.assert_called_once_with("NVIDIA GPU is lost", update_initramfs=False)
+
+            # 4. A real fatal kernel fault engages Safe Mode immediately even before NVML was ever healthy
+            daemon.nvidia.enable_safe_mode.reset_mock()
+            daemon._nvml_ever_healthy = False
+            daemon.gpu.check_health = mock.Mock(return_value=unhealthy_no_mod)
+            daemon.nvidia.detect_kernel_crash_events = mock.Mock(
+                return_value=["Fatal NVIDIA Xid hardware/driver fault: Xid 79"]
+            )
+            daemon._check_nvidia_watchdog()
+            daemon.nvidia.enable_safe_mode.assert_called_once_with(
+                "Fatal NVIDIA Xid hardware/driver fault: Xid 79",
+                update_initramfs=False,
+            )
 
 
 if __name__ == "__main__":
