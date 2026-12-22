@@ -1,7 +1,10 @@
-"""Reusable GTK4 widgets for LegionCtl matching the Figma component library."""
+"""Reusable GTK4 widgets for LegionCtl."""
 
 from __future__ import annotations
 
+import math
+import time
+from collections import deque
 from typing import Any, Callable, Iterable
 
 import gi
@@ -25,6 +28,9 @@ except ImportError:
 
 from legionctl.config import FanCurvePoint
 
+CPU_COLOR = (1, 103 / 255, 109 / 255)
+GPU_COLOR = (72 / 255, 221 / 255, 237 / 255)
+
 
 def make_label(
     text: str,
@@ -45,6 +51,7 @@ def make_label(
 
 def make_badge(text: str, tone: str = "neutral") -> Gtk.Label:
     lbl = make_label(text, css_classes=("legion-badge", tone), xalign=0.5)
+    lbl.set_valign(Gtk.Align.CENTER)
     return lbl
 
 
@@ -97,6 +104,128 @@ def make_card(
 
     card.append(hdr)
     return card, card
+
+
+def _texture(surface: Any) -> Gdk.MemoryTexture:
+    surface.flush()
+    return Gdk.MemoryTexture.new(
+        surface.get_width(), surface.get_height(),
+        Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED,
+        GLib.Bytes.new(bytes(surface.get_data())), surface.get_stride(),
+    )
+
+
+class ThermalMonitor(Gtk.Box):
+    """Paired temperature and fan readout with a rolling minute of local history."""
+
+    def __init__(self, title: str, *, gpu: bool = False) -> None:
+        super().__init__(orientation=Gtk.Orientation.VERTICAL, spacing=6)
+        self.add_css_class("legion-card")
+        accent = "legion-cyan-text" if gpu else "legion-crimson-text"
+        self.rgb = GPU_COLOR if gpu else CPU_COLOR
+        self.samples: deque[tuple[float, float | None]] = deque(maxlen=240)
+        self.set_orientation(Gtk.Orientation.HORIZONTAL)
+        self.set_spacing(14)
+        gauge = Gtk.Overlay()
+        self.dial = Gtk.Picture()
+        self.dial.set_size_request(126, 126)
+        gauge.set_child(self.dial)
+        self.value = make_label("— °C", css_classes=("legion-temperature",), xalign=0.5)
+        gauge.add_overlay(self.value)
+        self.append(gauge)
+
+        history = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=7, hexpand=True)
+        self.append(history)
+        header = Gtk.Box(spacing=8)
+        header.append(make_label(title, css_classes=("legion-section-title",), hexpand=True))
+        self.fan = make_label("Fan — RPM", css_classes=("legion-mono-val", accent))
+        header.append(self.fan)
+        history.append(header)
+        self.plot = Gtk.Picture()
+        self.plot.set_size_request(-1, 70)
+        self.plot.add_css_class("legion-plot")
+        if hasattr(Gtk, "ContentFit"):
+            self.plot.set_content_fit(Gtk.ContentFit.FILL)
+        self.plot.set_tooltip_text("Last 60 seconds · 0–110 °C")
+        self.plot.set_visible(cairo is not None)
+        history.append(self.plot)
+        footer = Gtk.Box(spacing=8)
+        self.details = make_label("", css_classes=("legion-caption",), hexpand=True, wrap=True)
+        footer.append(self.details)
+        if cairo is not None:
+            footer.append(make_label("60 s", css_classes=("legion-muted",)))
+        history.append(footer)
+
+    def update(self, temp: float | None, rpm: int | None, details: str) -> None:
+        self.value.set_label(f"{temp:.1f} °C" if temp is not None else "— °C")
+        self.fan.set_label(f"Fan  {rpm:,} RPM" if rpm is not None else "Fan — RPM")
+        self.details.set_label(details)
+        if cairo is None:
+            return
+        self._draw_dial(temp)
+        now = time.monotonic()
+        self.samples.append((now, temp))
+        while self.samples[0][0] < now - 60:
+            self.samples.popleft()
+        width, height = max(320, self.plot.get_width()), 70
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, width, height)
+        cr = cairo.Context(surface)
+        cr.set_source_rgba(*self.rgb, 0.15)
+        cr.set_line_width(1)
+        for y in (4.5, 35.5, 66.5):
+            cr.move_to(0, y)
+            cr.line_to(width, y)
+        cr.stroke()
+        fill = cairo.LinearGradient(0, 0, 0, height)
+        fill.add_color_stop_rgba(0, *self.rgb, 0.52)
+        fill.add_color_stop_rgba(1, *self.rgb, 0.01)
+        last = None
+        for ts, sample in self.samples:
+            if sample is None:
+                last = None
+                continue
+            x = width - 4 - (now - ts) * (width - 8) / 60
+            y = 66 - min(110, max(0, sample)) * 62 / 110
+            if last is not None and ts - last[0] <= 3:
+                _, px, py = last
+                cr.move_to(px, py)
+                cr.line_to(x, y)
+                cr.line_to(x, height)
+                cr.line_to(px, height)
+                cr.set_source(fill)
+                cr.fill()
+                cr.move_to(px, py)
+                cr.line_to(x, y)
+                cr.set_source_rgb(*self.rgb)
+                cr.set_line_width(2)
+                cr.set_line_cap(cairo.LINE_CAP_ROUND)
+                cr.stroke()
+            last = ts, x, y
+        if last is not None:
+            cr.set_source_rgb(*self.rgb)
+            cr.arc(x, y, 3, 0, math.tau)
+            cr.fill()
+        self.plot.set_paintable(_texture(surface))
+
+    def _draw_dial(self, temp: float | None) -> None:
+        """Render the same 0–110 °C scale as the trace at double resolution."""
+        surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, 252, 252)
+        cr = cairo.Context(surface)
+        cr.scale(2, 2)
+        start = math.radians(135)
+        sweep = math.radians(270)
+        level = min(1, max(0, (temp or 0) / 110))
+        cr.set_line_width(7)
+        for i in range(48):
+            angle = start + i * sweep / 48
+            cr.set_source_rgba(*self.rgb, 1 if i < level * 48 else 0.16)
+            cr.arc(63, 63, 56, angle, angle + sweep / 48 * 0.75)
+            cr.stroke()
+        cr.set_line_width(1.5)
+        cr.set_source_rgba(*self.rgb, 0.6)
+        cr.arc(63, 63, 48, start, start + level * sweep)
+        cr.stroke()
+        self.dial.set_paintable(_texture(surface))
 
 
 class KpiCard(Gtk.Box):
@@ -215,7 +344,7 @@ class SliderRow(Gtk.Box):
             self.scale.add_css_class(f"legion-{accent}")
         self.scale.connect("value-changed", self._on_value_changed)
 
-        self.caption_lbl = make_label(range_caption, css_classes=("legion-muted",))
+        self.caption_lbl = make_label(range_caption, css_classes=("legion-muted",), wrap=True)
 
         self.append(top)
         self.append(self.scale)
@@ -236,7 +365,8 @@ class SliderRow(Gtk.Box):
 
     def _fire_commit(self, val: int) -> bool:
         self._debounce_id = None
-        self._on_commit(val)
+        if self.scale.is_sensitive() and self.adj.get_lower() <= val <= self.adj.get_upper():
+            self._on_commit(val)
         return False
 
     def set_value(
@@ -290,7 +420,7 @@ class SelectorRow(Gtk.Box):
         ctrl.set_valign(Gtk.Align.CENTER)
         self.prev_btn = make_button("‹", lambda _b: on_step(-1), css_class="legion-step-btn")
         self.val_lbl = make_label("--", css_classes=("legion-mono-val",), xalign=0.5)
-        self.val_lbl.set_size_request(116, -1)
+        self.val_lbl.set_size_request(94, -1)
         self.next_btn = make_button("›", lambda _b: on_step(+1), css_class="legion-step-btn")
 
         ctrl.append(self.prev_btn)
@@ -405,7 +535,8 @@ class FanSpeedControlRow(Gtk.Box):
 
     def _fire_scale(self, val: int) -> bool:
         self._debounce_id = None
-        self._commit(val)
+        if self.scale.is_sensitive() and self.adj.get_lower() <= val <= self.adj.get_upper():
+            self._commit(val)
         return False
 
     def update_channel(
@@ -514,6 +645,7 @@ class FanCurveCanvas(Gtk.Box):
             if hasattr(pic, "set_content_fit") and hasattr(Gtk, "ContentFit"):
                 pic.set_content_fit(Gtk.ContentFit.FILL)
             self._picture = pic
+            pic.connect("map", self._on_plot_mapped)
             self.append(pic)
             self._attach_controllers(pic)
             self._render_surface_texture()
@@ -740,6 +872,16 @@ class FanCurveCanvas(Gtk.Box):
         self._last_surf_size = (max(1, int(w)), max(1, int(h)))
         self._draw_to_cairo(cr, w, h)
 
+    def _on_plot_mapped(self, picture: Gtk.Picture) -> None:
+        # The editor can receive its first readings before it has an allocation.
+        def redraw_when_allocated(widget: Gtk.Picture, _clock: Gdk.FrameClock) -> bool:
+            if not widget.get_width():
+                return GLib.SOURCE_CONTINUE
+            self._render_surface_texture()
+            return GLib.SOURCE_REMOVE
+
+        picture.add_tick_callback(redraw_when_allocated)
+
     def _redraw(self) -> None:
         if self._drawing_area is not None:
             self._drawing_area.queue_draw()
@@ -759,16 +901,7 @@ class FanCurveCanvas(Gtk.Box):
         surf = cairo.ImageSurface(cairo.FORMAT_ARGB32, w, h)
         cr = cairo.Context(surf)
         self._draw_to_cairo(cr, w, h)
-        surf.flush()
-        gbytes = GLib.Bytes.new(bytes(surf.get_data()))
-        tex = Gdk.MemoryTexture.new(
-            surf.get_width(),
-            surf.get_height(),
-            Gdk.MemoryFormat.B8G8R8A8_PREMULTIPLIED,
-            gbytes,
-            surf.get_stride(),
-        )
-        self._picture.set_paintable(tex)
+        self._picture.set_paintable(_texture(surf))
 
     def _update_fallback_text(self) -> None:
         if self._fallback_lbl is None:
@@ -891,16 +1024,16 @@ class FanCurveCanvas(Gtk.Box):
 
         # Draw unselected channel first so selected channel's handles sit cleanly on top
         if self._selected_channel == "gpu":
-            draw_series("cpu", self._cpu_points, (34 / 255, 211 / 255, 238 / 255))
-            draw_series("gpu", self._gpu_points, (225 / 255, 29 / 255, 72 / 255))
+            draw_series("cpu", self._cpu_points, CPU_COLOR)
+            draw_series("gpu", self._gpu_points, GPU_COLOR)
         else:
-            draw_series("gpu", self._gpu_points, (225 / 255, 29 / 255, 72 / 255))
-            draw_series("cpu", self._cpu_points, (34 / 255, 211 / 255, 238 / 255))
+            draw_series("gpu", self._gpu_points, GPU_COLOR)
+            draw_series("cpu", self._cpu_points, CPU_COLOR)
 
         # Live temperature vertical crosshairs & top labels
         if self._cpu_temp is not None:
             cx = tx(self._cpu_temp)
-            cr.set_source_rgba(34 / 255, 211 / 255, 238 / 255, 0.70)
+            cr.set_source_rgba(*CPU_COLOR, 0.70)
             cr.set_line_width(1.2)
             cr.set_dash([4.0, 3.0])
             cr.move_to(cx, pad_t)
@@ -911,7 +1044,7 @@ class FanCurveCanvas(Gtk.Box):
             cr.show_text(f"CPU {self._cpu_temp:.0f}°C")
         if self._gpu_temp is not None:
             gx = tx(self._gpu_temp)
-            cr.set_source_rgba(225 / 255, 29 / 255, 72 / 255, 0.75)
+            cr.set_source_rgba(*GPU_COLOR, 0.75)
             cr.set_line_width(1.2)
             cr.set_dash([4.0, 3.0])
             cr.move_to(gx, pad_t)
@@ -923,14 +1056,14 @@ class FanCurveCanvas(Gtk.Box):
 
         # Top header strip: Legend (left) + Selected point readout (right)
         cr.set_font_size(10)
-        cr.set_source_rgb(34 / 255, 211 / 255, 238 / 255)
+        cr.set_source_rgb(*CPU_COLOR)
         cr.arc(pad_l + 6, 10, 3.5, 0, 6.2831853)
         cr.fill()
         cr.set_source_rgb(148 / 255, 163 / 255, 184 / 255)
         cr.move_to(pad_l + 14, 13)
         cr.show_text("CPU")
 
-        cr.set_source_rgb(225 / 255, 29 / 255, 72 / 255)
+        cr.set_source_rgb(*GPU_COLOR)
         cr.arc(pad_l + 48, 10, 3.5, 0, 6.2831853)
         cr.fill()
         cr.set_source_rgb(148 / 255, 163 / 255, 184 / 255)
@@ -940,11 +1073,11 @@ class FanCurveCanvas(Gtk.Box):
         sel_pt = self.get_selected_point()
         if sel_pt is not None:
             ch_lbl = self._selected_channel.upper()
-            info_txt = f"{ch_lbl} P{self._selected_idx + 1}: {sel_pt.temp_c}°C → {sel_pt.rpm:,} RPM"
+            info_txt = f"{ch_lbl} P{self._selected_idx + 1}: {sel_pt.temp_c}°C  /  {sel_pt.rpm:,} RPM"
             if self._selected_channel == "cpu":
-                cr.set_source_rgb(34 / 255, 211 / 255, 238 / 255)
+                cr.set_source_rgb(*CPU_COLOR)
             else:
-                cr.set_source_rgb(251 / 255, 113 / 255, 133 / 255)
+                cr.set_source_rgb(*GPU_COLOR)
             ext = cr.text_extents(info_txt)
             cr.move_to(max(pad_l + 190, width - pad_r - ext.width), 13)
             cr.show_text(info_txt)

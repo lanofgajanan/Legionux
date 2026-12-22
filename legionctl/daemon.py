@@ -7,7 +7,6 @@ import json
 import os
 import signal
 import socket
-import stat
 import threading
 import time
 import uuid
@@ -599,6 +598,7 @@ class LegionDaemon:
 
     def _handle_client(self, conn: socket.socket) -> None:
         try:
+            conn.settimeout(5.0)
             data = b""
             while b"\n" not in data and len(data) < 256 * 1024:
                 chunk = conn.recv(4096)
@@ -625,23 +625,25 @@ class LegionDaemon:
             conn.close()
 
     def serve_forever(self) -> None:
+        # Resolve access before touching an existing socket. An unknown group
+        # must abort startup rather than grant privileged RPCs to other users.
+        gid = grp.getgrnam(self.socket_group).gr_gid if self.socket_group else None
         self.socket_path.parent.mkdir(parents=True, exist_ok=True)
         if self.socket_path.exists():
+            if not self.socket_path.is_socket():
+                raise FileExistsError(f"Refusing to replace {self.socket_path}")
             self.socket_path.unlink()
 
         srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        srv.bind(str(self.socket_path))
-
-        # Allow local group/users to communicate with daemon without sudo
-        if self.socket_group:
-            try:
-                gid = grp.getgrnam(self.socket_group).gr_gid
-                os.chown(self.socket_path, 0, gid)
-                os.chmod(self.socket_path, stat.S_IRUSR | stat.S_IWUSR | stat.S_IRGRP | stat.S_IWGRP)
-            except KeyError:
-                os.chmod(self.socket_path, 0o666)
-        else:
-            os.chmod(self.socket_path, 0o666)
+        try:
+            srv.bind(str(self.socket_path))
+            os.chmod(self.socket_path, 0o600)
+            if gid is not None:
+                os.chown(self.socket_path, -1, gid)
+                os.chmod(self.socket_path, 0o660)
+        except OSError:
+            srv.close()
+            raise
 
         srv.listen(16)
         srv.settimeout(1.0)

@@ -119,6 +119,7 @@ After=systemd-modules-load.service multi-user.target
 
 [Service]
 Type=simple
+UMask=0022
 ExecStart=/usr/bin/python3 $INSTALL_ROOT/bin/legionctl daemon --socket $SOCK --group $TARGET_GROUP
 Restart=on-failure
 RestartSec=2
@@ -149,6 +150,11 @@ for _ in $(seq 1 40); do
   [[ -S "$SOCK" ]] && break
   sleep 0.25
 done
+
+if ! systemctl is-active --quiet legionctld.service || [[ ! -S "$SOCK" ]]; then
+  echo "LegionCtl daemon failed to start. Check journalctl -u legionctld.service." >&2
+  exit 1
+fi
 
 # 7. Desktop application entry & icon.
 step "Installing Ubuntu desktop application entry & icon"

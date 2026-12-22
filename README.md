@@ -2,6 +2,37 @@
 
 Built from reverse-engineering **Lenovo Legion Space (`v2.1.11.33`)**, **Lenovo Legion Toolkit**, and **Ubuntu Linux Kernel 7.0**'s `lenovo_wmi_*` drivers specifically for Lenovo Legion laptops (including systems with corrupted/missing DMI serial numbers where `product_name` reports `INVALID`).
 
+## Desktop app · v0.4.0
+
+Open **LegionCtl** from the Ubuntu app launcher or run `legionctl --no-update gui` from any directory after installation. Close an older window first so GTK starts the new version.
+
+![LegionCtl overview with simulated CPU and GPU temperatures](docs/overview.png)
+
+- **Overview** combines five performance profiles, fan speeds, 60-second temperature charts and quick controls. Performance, Extreme and Custom require AC power.
+- **Cooling** lets you drag CPU and GPU curve points, adjust hysteresis and set fan targets and CPU limits.
+- **Graphics** shows clock speeds, GPU power and VRAM usage alongside GPU mode and tuning controls.
+- **Display** groups HDR, refresh rate, VRR and overdrive.
+- **Battery & devices** groups charge policies, keyboard, camera and input locks.
+- **Driver** shows NVIDIA package status, updates, rollback and recovery controls. Some changes require a reboot.
+
+### Install or upgrade on Ubuntu
+
+Run these commands in the extracted [release](https://github.com/lanofgajanan/Legionux/releases/latest) or repository root. The installer replaces the system copy, restarts the privileged service and installs the desktop entry, kernel hooks and NVIDIA boot guard.
+
+```bash
+sudo apt install python3-gi python3-gi-cairo python3-cairo gir1.2-gtk-4.0 python3-click python3-rich build-essential linux-headers-$(uname -r)
+sudo ./scripts/install-system.sh
+legionctl --no-update gui
+```
+
+To try the checkout with your current permissions, run `./bin/legionctl --no-update gui` from the repository root. Available controls depend on your laptop, drivers, desktop session and daemon access.
+
+### Privacy and local access
+
+Temperature history stays in memory. The dashboard reads local sensors and uses a Unix socket at `/run/legionctl/legionctld.sock`. The installer grants control to root and the installing user's primary group. Members can change hardware settings and manage drivers. Use a private primary group on shared systems. A manually started daemon defaults to owner-only access and rejects an unknown group.
+
+Settings can persist in `/etc/legionctl/config.json` or the user's configuration directory. Installation logs and driver diagnostics may contain local paths and hardware details. Review them before sharing. Driver package operations use Ubuntu's configured APT repositories.
+
 ## Architecture Overview
 
 - **Kernel Bridge (`kmod/legion_wmi_ext.c`)**: Out-of-tree GPL module exposing `/sys/kernel/legion_wmi_ext/` for `LENOVO_GAMEZONE_DATA`, `LENOVO_OTHER_METHOD`, `LENOVO_FAN_METHOD`, and `VPC2004` ACPI controls with cached GameZone capability probes and state mutex locking.
@@ -65,7 +96,7 @@ sudo ./scripts/setup-secureboot-mok.sh
 ```
 Reboot once and confirm **Enroll MOK -> Continue -> Yes -> (password) -> Reboot** on the blue UEFI screen.
 
-Once installed, every CLI/TUI command (and any GUI you build later!) works cleanly without `sudo`:
+Examples for an authorized user after installation follow. These commands can change hardware or driver settings.
 ```bash
 legionctl tui
 legionctl mode extreme
@@ -96,7 +127,7 @@ legionctl system flip-to-start on
 - **Runtime watchdog (`legionctld`):** Periodically verifies active dGPU health without waking RTD3-suspended GPUs, engaging Safe Mode automatically on repeated fatal NVML/PCIe failures.
 - **Recovery:** Run `legionctl nvidia rollback` to restore your prior working Ubuntu `-open` driver, or `legionctl nvidia safe-mode off` to re-enable NVIDIA.
 
-## GUI Integration (Built for Your Future GUI)
-Your future GTK4 / Qt / Electron / Tauri GUI can talk directly to either:
+## Client integration
+The GTK4 app uses the Python client. Custom integrations can use either interface.
 1. **Python API:** `from legionctl.client import LegionClient` (`get_snapshot().to_dict()`, `set_thermal_mode()`, `set_gpu_oc()`, `toggle_hdr()`, etc.)
 2. **Unix Socket JSON-RPC (`/run/legionctl/legionctld.sock`):** newline-delimited JSON `{"method": "set_thermal_mode", "params": {"mode": "custom"}}` -> `{"ok": true, "result": ...}`.

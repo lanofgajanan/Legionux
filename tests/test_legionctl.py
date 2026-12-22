@@ -148,6 +148,20 @@ class DaemonClientRpcTests(unittest.TestCase):
             gpu_oc_saved=LegionConfig().gpu_oc,
         )
 
+    def test_bad_group_preserves_existing_socket_path(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "daemon.sock"
+            path.write_text("keep")
+            with mock.patch("legionctl.daemon.load_config", return_value=LegionConfig()):
+                daemon = LegionDaemon(socket_path=str(path), socket_group="missing")
+            with mock.patch("legionctl.daemon.grp.getgrnam", side_effect=KeyError):
+                with self.assertRaises(KeyError):
+                    daemon.serve_forever()
+            daemon.socket_group = None
+            with self.assertRaises(FileExistsError):
+                daemon.serve_forever()
+            self.assertEqual(path.read_text(), "keep")
+
     def test_rpc_error_propagation_and_unified_snapshot(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             sock_path = Path(tmp) / "legionctld.sock"
@@ -175,6 +189,7 @@ class DaemonClientRpcTests(unittest.TestCase):
                         break
                     threading.Event().wait(0.02)
                 try:
+                    self.assertEqual(sock_path.stat().st_mode & 0o777, 0o600)
                     client = LegionClient(socket_path=str(sock_path))
 
                     # 1. HardwarePolicyError MUST NOT fall through to direct_fn()
@@ -457,6 +472,7 @@ class NvidiaDriverTests(unittest.TestCase):
                         break
                     threading.Event().wait(0.02)
                 try:
+                    self.assertEqual(sock_path.stat().st_mode & 0o777, 0o600)
                     client = LegionClient(socket_path=str(sock_path))
                     idle_st = client.get_nvidia_job_status()
                     self.assertEqual(idle_st["state"], "idle")
@@ -743,6 +759,47 @@ class CliSmokeTests(unittest.TestCase):
 
 
 class GuiTests(unittest.TestCase):
+    def test_thermal_monitor_and_responsive_columns(self) -> None:
+        try:
+            from legionctl.gui import widgets
+            from legionctl.gui.app import Gtk, Gdk, LegionMainWindow
+        except (ImportError, ValueError) as exc:
+            self.skipTest(str(exc))
+        if Gdk.Display.get_default() is None:
+            self.skipTest("GTK display unavailable")
+
+        with mock.patch.object(widgets, "cairo", None):
+            monitor = widgets.ThermalMonitor("CPU")
+            monitor.update(None, 0, "Idle")
+            self.assertFalse(monitor.plot.get_visible())
+            self.assertEqual(monitor.value.get_label(), "— °C")
+            self.assertIn("0 RPM", monitor.fan.get_label())
+
+        if widgets.cairo is not None:
+            monitor = widgets.ThermalMonitor("GPU", gpu=True)
+            with mock.patch.object(widgets, "time") as clock:
+                clock.monotonic.side_effect = [0, 1, 61]
+                monitor.update(63, 2500, "Hybrid")
+                monitor.update(None, None, "Hybrid")
+                monitor.update(55, 2100, "Hybrid")
+            self.assertEqual(list(monitor.samples), [(1, None), (61, 55)])
+            self.assertIsNotNone(monitor.plot.get_paintable())
+            self.assertEqual(monitor.value.get_label(), "55.0 °C")
+
+        columns = Gtk.Box(spacing=16)
+        for width in (300, 400):
+            panel = Gtk.Box()
+            panel.set_size_request(width, -1)
+            columns.append(panel)
+        viewport = Gtk.Adjustment(upper=1200)
+        viewport.connect("notify::page-size", LegionMainWindow._fit_columns, columns)
+        for size, wide in ((900, True), (720, False), (816, True)):
+            viewport.set_page_size(size)
+            self.assertEqual(columns.get_homogeneous(), wide)
+            self.assertEqual(columns.get_orientation(),
+                             Gtk.Orientation.HORIZONTAL if wide else Gtk.Orientation.VERTICAL)
+
+
     def test_gui_css_canvas_fallback_and_reboot_guard(self) -> None:
         try:
             import gi
@@ -896,7 +953,15 @@ class GuiTests(unittest.TestCase):
                         overdrive_supported=False,
                     )
                 ]
+                dummy_snap.power_fan.available_modes = ["quiet", "balanced", "performance", "extreme", "custom"]
+                dummy_snap.system.ac_online = False
                 win._apply_snapshot(dummy_snap, True)
+                for mode in ("performance", "extreme", "custom"):
+                    self.assertFalse(win._ov_mode_tiles[mode].get_sensitive())
+                self.assertTrue(win._ov_mode_tiles["balanced"].get_sensitive())
+                dummy_snap.system.ac_online = True
+                win._apply_snapshot(dummy_snap, True)
+                self.assertTrue(win._ov_mode_tiles["performance"].get_sensitive())
                 self.assertFalse(win.disp_od_toggle.switch.get_sensitive())
                 self.assertIn("65 W", win.th_pl1.caption_lbl.get_label())
                 self.assertIn("40 – 95 W", win.th_pl1.caption_lbl.get_label())

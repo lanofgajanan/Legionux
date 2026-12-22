@@ -12,7 +12,7 @@ import gi
 
 gi.require_version("Gdk", "4.0")
 gi.require_version("Gtk", "4.0")
-from gi.repository import Gdk, GLib, Gtk  # type: ignore
+from gi.repository import Gdk, GLib, Gtk, Pango  # type: ignore
 
 from legionctl import __version__
 from legionctl.client import LegionClient
@@ -32,6 +32,7 @@ from legionctl.gui.widgets import (
     KpiCard,
     SelectorRow,
     SliderRow,
+    ThermalMonitor,
     ToggleRow,
     make_badge,
     make_button,
@@ -41,20 +42,29 @@ from legionctl.gui.widgets import (
 )
 
 VIEWS = (
-    ("overview", "Overview", "Live hardware telemetry, thermal preset & quick system toggles"),
-    ("thermal", "Thermal & Fans", "EC 10-step fan table, manual targets, CPU PPT limits & custom fan curve"),
-    ("gpu", "GPU & OC", "Wayland-native NVML VF offsets, power limits, MUX switch & WMI cTGP"),
-    ("display", "Display & HDR", "GNOME Mutter Wayland DisplayConfig (BT2100 HDR, Hz, VRR) & Panel Overdrive"),
-    ("battery", "Battery & Sys", "VPC2004 ACPI battery charge modes, keyboard backlight & WMI locks"),
-    ("nvidia", "NVIDIA Driver", "Official Ubuntu -open driver lifecycle, rollback, modprobe S0ix & crash guard"),
+    ("overview", "Overview", "Temperatures, fan speeds and system controls"),
+    ("thermal", "Cooling", "Fan curves, manual cooling and CPU power limits"),
+    ("gpu", "Graphics", "Clock offsets, power limits and graphics mode"),
+    ("display", "Display", "Refresh rate, color and panel response"),
+    ("battery", "Battery & devices", "Charging, backlight and device controls"),
+    ("nvidia", "Driver", "Driver updates, rollback and recovery"),
 )
 
+NAV_ICONS = {
+    "overview": "view-grid-symbolic",
+    "thermal": "system-run-symbolic",
+    "gpu": "preferences-system-symbolic",
+    "display": "video-display-symbolic",
+    "battery": "battery-symbolic",
+    "nvidia": "drive-harddisk-symbolic",
+}
+
 THERMAL_MODES = (
-    ("quiet", "Quiet", "Low Power • Silent"),
-    ("balanced", "Balanced", "Auto • Everyday"),
-    ("performance", "Performance", "Boost • AC Only"),
-    ("extreme", "Extreme", "Max Power • AC Only"),
-    ("custom", "Custom", "User Curve • EC Table"),
+    ("quiet", "Quiet", "Low power"),
+    ("balanced", "Balanced", "Everyday use"),
+    ("performance", "Performance", "Boost · AC only"),
+    ("extreme", "Extreme", "Max · AC only"),
+    ("custom", "Custom", "Tuned · AC only"),
 )
 
 
@@ -63,7 +73,14 @@ class LegionMainWindow(Gtk.ApplicationWindow):
 
     def __init__(self, app: Gtk.Application) -> None:
         super().__init__(application=app, title="LegionCtl — Hardware Control")
-        self.set_default_size(1280, 800)
+        self.set_default_size(1280, 840)
+        titlebar = Gtk.HeaderBar()
+        brand = Gtk.Box(spacing=9)
+        brand.append(make_label("LegionCtl", css_classes=("legion-brand-title",)))
+        titlebar.pack_start(brand)
+        self.active_profile = make_label("Detecting profile", css_classes=("legion-caption",))
+        titlebar.set_title_widget(self.active_profile)
+        self.set_titlebar(titlebar)
         self.set_icon_name("io.legionux.LegionCtl")
         self.add_css_class("legion-window")
 
@@ -97,18 +114,18 @@ class LegionMainWindow(Gtk.ApplicationWindow):
 
     # --- Layout Shell ---
     def _build_layout(self) -> None:
-        root = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=0)
-        root.append(self._build_sidebar())
+        root = Gtk.Box(orientation=Gtk.Orientation.VERTICAL)
+        root.append(self._build_navigation())
 
-        main_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
+        main_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=12)
         main_col.set_hexpand(True)
         main_col.set_vexpand(True)
         main_col.set_margin_start(24)
         main_col.set_margin_end(24)
-        main_col.set_margin_top(20)
+        main_col.set_margin_top(12)
         main_col.set_margin_bottom(16)
 
-        main_col.append(self._build_topbar())
+        main_col.append(self._build_page_heading())
 
         self.stack = Gtk.Stack()
         self.stack.set_transition_type(Gtk.StackTransitionType.CROSSFADE)
@@ -126,10 +143,19 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         }
         for key, _title, _sub in VIEWS:
             sc = Gtk.ScrolledWindow()
-            sc.set_policy(Gtk.PolicyType.NEVER, Gtk.PolicyType.AUTOMATIC)
+            sc.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.AUTOMATIC)
             sc.set_hexpand(True)
             sc.set_vexpand(True)
-            sc.set_child(builders[key]())
+            page = builders[key]()
+            sc.set_child(page)
+            for group in page:
+                if group.has_css_class("settings-columns"):
+                    # Reflow after GTK finishes allocating the viewport.
+                    sc.get_hadjustment().connect(
+                        "notify::page-size",
+                        lambda adj, prop, panels: GLib.idle_add(self._fit_columns, adj, prop, panels),
+                        group,
+                    )
             self.stack.add_named(sc, key)
 
         main_col.append(self.stack)
@@ -138,117 +164,87 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         self.toast_box = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         self.toast_box.add_css_class("legion-toast")
         self.toast_lbl = make_label(
-            "Ready — connected to LegionCtl backend.",
+            "",
+            wrap=True,
             css_classes=("legion-caption",),
             hexpand=True,
         )
         self.toast_box.append(self.toast_lbl)
+        self.toast_box.set_visible(False)
         main_col.append(self.toast_box)
 
         root.append(main_col)
+        root.append(self._build_statusbar())
         self.set_child(root)
 
-    def _build_sidebar(self) -> Gtk.Box:
-        side = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
-        side.add_css_class("legion-sidebar")
-        side.set_size_request(240, -1)
-        side.set_margin_bottom(0)
+    @staticmethod
+    def _fit_columns(viewport: Gtk.Adjustment, _prop: object, group: Gtk.Box) -> None:
+        # Keep both panels equally wide only when both fit without scrolling.
+        minimum = max(child.measure(Gtk.Orientation.HORIZONTAL, -1)[0] for child in group)
+        wide = viewport.get_page_size() >= minimum * 2 + group.get_spacing()
+        group.set_homogeneous(wide)
+        group.set_orientation(Gtk.Orientation.HORIZONTAL if wide else Gtk.Orientation.VERTICAL)
 
-        inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
-        inner.set_margin_start(16)
-        inner.set_margin_end(16)
-        inner.set_margin_top(20)
-        inner.set_margin_bottom(16)
-        inner.set_vexpand(True)
-
-        # Brand Header
-        brand = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        logo = make_label("L", css_classes=("legion-logo-box",), xalign=0.5)
-        bcol = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        bcol.append(make_label("LegionCtl", css_classes=("legion-brand-title",)))
-        bcol.append(make_label(f"v{__version__} • Ubuntu Wayland", css_classes=("legion-muted",)))
-        brand.append(logo)
-        brand.append(bcol)
-        inner.append(brand)
-
-        # Daemon & Kmod Badges
-        st_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        self.daemon_badge = make_badge("Daemon --", "neutral")
-        self.kmod_badge = make_badge("Bridge --", "neutral")
-        st_row.append(self.daemon_badge)
-        st_row.append(self.kmod_badge)
-        inner.append(st_row)
-
-        # Nav Buttons
-        nav_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+    def _build_navigation(self) -> Gtk.Widget:
+        rail = Gtk.Box(spacing=4)
+        rail.add_css_class("legion-navigation")
         self._nav_btns: dict[str, Gtk.Button] = {}
-        for key, title, _sub in VIEWS:
-            btn = make_button(
-                title,
-                lambda _b, k=key: self._switch_view(k),
-                css_class="legion-nav-btn",
-            )
-            btn.get_child().set_xalign(0.0)  # type: ignore[union-attr]
-            if key == "overview":
-                btn.add_css_class("active")
+        for key, title, _ in VIEWS:
+            btn = make_button(title, lambda _b, k=key: self._switch_view(k), css_class="legion-nav-btn")
+            label = Gtk.Box(spacing=8)
+            label.set_halign(Gtk.Align.CENTER)
+            label.append(Gtk.Image.new_from_icon_name(NAV_ICONS[key]))
+            label.append(make_label(title))
+            btn.set_child(label)
+            btn.set_hexpand(True)
             self._nav_btns[key] = btn
-            nav_box.append(btn)
-        inner.append(nav_box)
+            rail.append(btn)
+        self._nav_btns["overview"].add_css_class("active")
 
-        spacer = Gtk.Box()
-        spacer.set_vexpand(True)
-        inner.append(spacer)
+        scroller = Gtk.ScrolledWindow()
+        scroller.set_policy(Gtk.PolicyType.AUTOMATIC, Gtk.PolicyType.NEVER)
+        scroller.set_child(rail)
+        return scroller
 
-        # Bottom Hardware Card
-        hw = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        hw.add_css_class("legion-card")
-        hw.append(make_label("System hardware", css_classes=("legion-muted",)))
-        self.hw_bios_lbl = make_label("BIOS: --", css_classes=("legion-mono-small",))
-        self.hw_gpu_lbl = make_label("GPU: Detecting...", css_classes=("legion-caption",), wrap=True)
-        self.hw_power_lbl = make_label("Power: --", css_classes=("legion-mono-small", "legion-emerald-text"))
-        hw.append(self.hw_bios_lbl)
-        hw.append(self.hw_gpu_lbl)
-        hw.append(self.hw_power_lbl)
-        inner.append(hw)
-
-        side.append(inner)
-        return side
-
-    def _build_topbar(self) -> Gtk.Box:
-        bar = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        bar.set_valign(Gtk.Align.CENTER)
-
-        tcol = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-        tcol.set_hexpand(True)
+    def _build_page_heading(self) -> Gtk.Box:
+        heading = Gtk.Box(spacing=12)
+        titles = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2, hexpand=True)
         self.page_title_lbl = make_label(VIEWS[0][1], css_classes=("legion-page-title",))
-        self.page_sub_lbl = make_label(VIEWS[0][2], css_classes=("legion-caption",))
-        tcol.append(self.page_title_lbl)
-        tcol.append(self.page_sub_lbl)
+        self.page_sub_lbl = make_label(VIEWS[0][2], css_classes=("legion-caption",), wrap=True)
+        titles.append(self.page_title_lbl)
+        titles.append(self.page_sub_lbl)
+        heading.append(titles)
 
-        live = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        live.add_css_class("legion-live-strip")
-        live.set_valign(Gtk.Align.CENTER)
-        self.top_cpu_lbl = make_label("CPU --°C", css_classes=("legion-mono-small", "legion-cyan-text"))
-        self.top_gpu_lbl = make_label("GPU --°C • --W", css_classes=("legion-mono-small", "legion-emerald-text"))
-        self.top_fan_lbl = make_label("FANS --/--", css_classes=("legion-mono-small", "legion-amber-text"))
-        live.append(self.top_cpu_lbl)
-        live.append(self.top_gpu_lbl)
-        live.append(self.top_fan_lbl)
+        self.hw_power_lbl = make_badge("Power unknown")
+        self.hw_power_lbl.set_valign(Gtk.Align.CENTER)
+        heading.append(self.hw_power_lbl)
 
-        self.sync_service_btn = make_button(
-            "Sync Service",
-            self._on_sync_service_clicked,
-            variant="primary",
-        )
+        self.sync_service_btn = make_button("Sync service", self._on_sync_service_clicked, variant="primary")
+        self.sync_service_btn.set_valign(Gtk.Align.CENTER)
         self.sync_service_btn.set_visible(False)
+        heading.append(self.sync_service_btn)
 
-        refresh_btn = make_button("Refresh", lambda _b: self._manual_refresh())
+        refresh = make_button("Refresh", lambda _b: self._manual_refresh())
+        refresh.set_valign(Gtk.Align.CENTER)
+        refresh.set_tooltip_text("Refresh hardware and driver status")
+        heading.append(refresh)
+        return heading
 
-        bar.append(tcol)
-        bar.append(live)
-        bar.append(self.sync_service_btn)
-        bar.append(refresh_btn)
-        return bar
+    def _build_statusbar(self) -> Gtk.Box:
+        status = Gtk.Box(spacing=8)
+        status.add_css_class("legion-statusbar")
+        self.daemon_badge = make_badge("Checking service")
+        self.kmod_badge = make_badge("Checking bridge")
+        status.append(self.daemon_badge)
+        status.append(self.kmod_badge)
+
+        self.hw_gpu_lbl = make_label("Detecting graphics", css_classes=("legion-caption",), hexpand=True)
+        self.hw_gpu_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        status.append(self.hw_gpu_lbl)
+        self.hw_bios_lbl = make_label("BIOS —", css_classes=("legion-mono-small",))
+        status.append(self.hw_bios_lbl)
+        status.append(make_label(f"v{__version__}", css_classes=("legion-muted",)))
+        return status
 
     def _switch_view(self, key: str) -> None:
         self._active_view = key
@@ -288,87 +284,103 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         self.ov_safemode_banner.set_visible(False)
         box.append(self.ov_safemode_banner)
 
-        # KPI Row
-        kpi_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
-        kpi_row.set_homogeneous(True)
-        self.kpi_cpu = KpiCard("CPU package", accent="cyan")
-        self.kpi_gpu = KpiCard("NVIDIA dGPU", accent="cyan")
-        self.kpi_fans = KpiCard("Cooling fans", accent="cyan")
-        self.kpi_bat = KpiCard("Battery & power", accent="cyan")
-        for k in (self.kpi_cpu, self.kpi_gpu, self.kpi_fans, self.kpi_bat):
-            kpi_row.append(k)
-        box.append(kpi_row)
+        monitors = Gtk.Box(spacing=14, homogeneous=True)
+        monitors.add_css_class("settings-columns")
+        self.kpi_cpu = ThermalMonitor("CPU package")
+        self.kpi_gpu = ThermalMonitor("NVIDIA GPU", gpu=True)
+        monitors.append(self.kpi_cpu)
+        monitors.append(self.kpi_gpu)
 
-        # Larger Thermal Mode Card with 5 Detailed Interactive Tiles
-        self.ov_mode_badge = make_badge("Active: --", "info")
+        self.ov_mode_badge = make_badge("Detecting", "neutral")
+        self.ov_mode_badge.set_visible(False)
         mode_card, _ = make_card(
-            "Thermal mode",
-            "Select active power and acoustic profile (Performance, Extreme, and Custom require AC power)",
-            self.ov_mode_badge,
+            "Performance profile",
+            trailing=self.ov_mode_badge,
             spacing=12,
         )
-        mode_grid = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
+        mode_card.add_css_class("legion-profile-deck")
+        mode_grid = Gtk.FlowBox()
         mode_grid.set_homogeneous(True)
+        mode_grid.set_selection_mode(Gtk.SelectionMode.NONE)
+        mode_grid.set_min_children_per_line(1)
+        mode_grid.set_max_children_per_line(5)
+        mode_grid.set_column_spacing(6)
+        mode_grid.set_row_spacing(6)
         self._ov_mode_tiles: dict[str, Gtk.Button] = {}
         for key, label, meta in THERMAL_MODES:
             tile = Gtk.Button()
             tile.add_css_class("legion-mode-tile")
-            tile.set_size_request(-1, 80)
+            tile.set_size_request(-1, 58)
             inner = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
             inner.set_valign(Gtk.Align.CENTER)
             t_lbl = make_label(label, css_classes=("legion-mode-title",))
             m_lbl = make_label(meta, css_classes=("legion-mode-meta",), wrap=True)
             inner.append(t_lbl)
             inner.append(m_lbl)
-            tile.set_child(inner)
+            content = Gtk.Box(spacing=10)
+            content.set_halign(Gtk.Align.CENTER)
+            icon = Gtk.Image.new_from_icon_name({
+                "quiet": "audio-volume-low-symbolic",
+                "balanced": "media-playlist-repeat-symbolic",
+                "performance": "media-seek-forward-symbolic",
+                "extreme": "weather-storm-symbolic",
+                "custom": "preferences-system-symbolic",
+            }[key])
+            icon.set_pixel_size(21)
+            content.append(icon)
+            content.append(inner)
+            tile.set_child(content)
             tile.connect("clicked", lambda _b, m=key: self._run_async(f"Thermal mode -> {m}", lambda: self.client.set_thermal_mode(m)))
             self._ov_mode_tiles[key] = tile
             mode_grid.append(tile)
+            mode_grid.get_child_at_index(len(self._ov_mode_tiles) - 1).set_focusable(False)
         mode_card.append(mode_grid)
         box.append(mode_card)
+        box.append(monitors)
 
         # 2-Column Quick Controls
         cols = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
         cols.set_homogeneous(True)
+        cols.add_css_class("settings-columns")
 
-        left_card, _ = make_card("Cooling & fan quick controls", "Direct fan steppers, max speed, and custom curve daemon")
+        left_card, _ = make_card("Cooling & power", spacing=4)
         self.ov_fan_quick = SelectorRow(
-            "Quick fan target",
-            "Default: Auto (1800–5400 RPM) • Step ±200 RPM (Custom mode)",
+            "Fan target",
+            "Custom mode · 200 RPM steps",
             self._step_all_fans,
         )
         self.ov_fullspeed_row = ToggleRow(
             "Fan full speed",
-            "Default: OFF • Lock both fans to max 5400 RPM for sustained loads",
+            "Run both fans at maximum speed",
             lambda en: self._run_async(f"Fan Full Speed -> {'ON' if en else 'OFF'}", lambda: self.client.set_fan_full_speed(en)),
         )
         self.ov_curve_row = ToggleRow(
             "Custom fan curve",
-            "Default: OFF • Piecewise-linear CPU & GPU curve (3 °C hysteresis)",
+            "Use the saved temperature curve",
             lambda en: self._run_async(f"Custom Fan Curve -> {'ON' if en else 'OFF'}", lambda: self.client.update_fan_curve(enabled=en)),
         )
         self.ov_bat_row = SelectorRow(
-            "Battery charge mode",
-            "Default: Normal (100%) • Conservation (~80%) • Rapid Charge",
+            "Charging",
+            "Normal, conservation or rapid",
             self._cycle_battery_mode,
         )
         for w in (self.ov_fan_quick, self.ov_fullspeed_row, self.ov_curve_row, self.ov_bat_row):
             left_card.append(w)
 
-        right_card, _ = make_card("Display & GPU quick controls", "Wayland display settings and GPU clock offsets")
+        right_card, _ = make_card("Display & graphics", spacing=4)
         self.ov_hdr_row = ToggleRow(
-            "Display HDR (BT2100)",
-            "Default: OFF (SDR) • Apply BT2100 color-mode via GNOME Mutter (no root)",
+            "HDR",
+            "Use BT.2100 color",
             lambda en: self._run_async(f"Display HDR -> {'ON' if en else 'OFF'}", lambda: self.client.set_hdr(en)),
         )
         self.ov_hz_row = SelectorRow(
-            "Panel Refresh Rate",
-            "Default: 165 Hz • Power-saver: 60 Hz",
+            "Refresh rate",
+            "Choose a supported rate",
             self._cycle_refresh_rate,
         )
         self.ov_oc_row = SelectorRow(
-            "GPU Clock Offsets",
-            f"Stock: +0/+0 MHz • Legion OC default: +{DEFAULT_GPU_OC_CORE_MHZ}/+{DEFAULT_GPU_OC_MEM_MHZ} MHz (step Core ±15)",
+            "GPU clock offsets",
+            "Core / memory in MHz",
             self._step_quick_gpu_oc,
         )
         self.ov_reset_oc_btn = make_button(
@@ -389,9 +401,8 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
         cols = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
         cols.set_homogeneous(True)
+        cols.add_css_class("settings-columns")
 
-        # Left Column
-        left_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
         auto_btn = make_button(
             "Return All to Auto",
             lambda _b: self._run_async("All fans returned to Auto", self.client.set_fans_auto),
@@ -440,7 +451,6 @@ class LegionMainWindow(Gtk.ApplicationWindow):
 
         for w in (self.th_fullspeed_row, self.th_fan1_ctrl, self.th_fan2_ctrl, ec_row):
             fan_card.append(w)
-        left_col.append(fan_card)
 
         # CPU Power Limits
         self.th_cpu_reset_btn = make_button(
@@ -470,12 +480,10 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         )
         for w in (self.th_pl1, self.th_pl2, self.th_pl3):
             cpu_card.append(w)
-        left_col.append(cpu_card)
 
-        # Right Column: Custom Fan Curve Engine
-        right_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
         self.th_hyst_badge = make_badge("Hysteresis 3 °C", "ok")
-        curve_card, _ = make_card("Custom fan curve", "Daemon loop with anchor-based cooling hysteresis", self.th_hyst_badge)
+        curve_card, _ = make_card("Fan curve editor", "Set fan speed at each temperature point", self.th_hyst_badge)
+        curve_card.add_css_class("legion-feature")
 
         self.th_curve_toggle = ToggleRow(
             "Enable custom fan curve",
@@ -561,12 +569,11 @@ class LegionMainWindow(Gtk.ApplicationWindow):
             )
         )
 
-        for w in (self.th_curve_toggle, self.th_hyst_row, plot_wrap, self.th_sel_temp_row, self.th_sel_rpm_row, btn_row):
+        for w in (plot_wrap, self.th_curve_toggle, self.th_hyst_row, self.th_sel_temp_row, self.th_sel_rpm_row, btn_row):
             curve_card.append(w)
-        right_col.append(curve_card)
-
-        cols.append(left_col)
-        cols.append(right_col)
+        box.append(curve_card)
+        cols.append(fan_card)
+        cols.append(cpu_card)
         box.append(cols)
         return box
 
@@ -590,7 +597,7 @@ class LegionMainWindow(Gtk.ApplicationWindow):
 
         kpi_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=12)
         kpi_row.set_homogeneous(True)
-        self.gpu_kpi_temp = KpiCard("GPU temp & draw", accent="cyan")
+        self.gpu_kpi_temp = KpiCard("Temperature & power", accent="cyan")
         self.gpu_kpi_clk = KpiCard("Core & memory clock", accent="cyan")
         self.gpu_kpi_vram = KpiCard("VRAM usage", accent="cyan")
         for k in (self.gpu_kpi_temp, self.gpu_kpi_clk, self.gpu_kpi_vram):
@@ -599,6 +606,7 @@ class LegionMainWindow(Gtk.ApplicationWindow):
 
         cols = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=16)
         cols.set_homogeneous(True)
+        cols.add_css_class("settings-columns")
 
         oc_hdr_btns = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
         self.gpu_legion_oc_btn = make_button(
@@ -619,21 +627,22 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         )
         oc_hdr_btns.append(self.gpu_legion_oc_btn)
         oc_hdr_btns.append(reset_btn)
-        oc_card, _ = make_card("Power & clock offsets", "Wayland-native NVML power cap and frequency offsets", oc_hdr_btns)
+        oc_card, _ = make_card("Power & clock offsets", "Tune the NVIDIA GPU through NVML")
+        oc_card.append(oc_hdr_btns)
         self.gpu_power_slider = SliderRow(
-            "GPU Power Limit (5..115 W)", 5, 115, 5, "W", "Stock default: 50 W • Perf/Max: 100–115 W • Range: 5 – 115 W",
+            "GPU power limit", 5, 115, 5, "W", "Stock default: 50 W • Perf/Max: 100–115 W • Range: 5 – 115 W",
             lambda w: self._run_async(f"GPU Power Limit -> {w} W", lambda: self.client.set_gpu_power(w)),
             accent="emerald",
         )
         self.gpu_core_slider = SliderRow(
-            "GPU Core Clock Offset (0..+200 MHz)", 0, 200, 10, "MHz",
+            "Core clock offset", 0, 200, 10, "MHz",
             f"Stock: +0 MHz • Legion Space OC default: +{DEFAULT_GPU_OC_CORE_MHZ} MHz • Max: +200 MHz (Stock boost: 3090 MHz)",
             lambda m: self._run_async(f"GPU Core OC -> +{m} MHz", lambda: self.client.set_gpu_oc(core_mhz=m)),
             accent="violet",
             prefix="+",
         )
         self.gpu_mem_slider = SliderRow(
-            "GPU Memory Clock Offset (0..+400 MHz)", 0, 400, 25, "MHz",
+            "Memory clock offset", 0, 400, 25, "MHz",
             f"Stock: +0 MHz • Legion Space OC default: +{DEFAULT_GPU_OC_MEM_MHZ} MHz • Max: +400 MHz (Stock mem: 12001 MHz)",
             lambda m: self._run_async(f"GPU Mem OC -> +{m} MHz", lambda: self.client.set_gpu_oc(mem_mhz=m)),
             accent="cyan",
@@ -642,8 +651,7 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         for w in (self.gpu_power_slider, self.gpu_core_slider, self.gpu_mem_slider):
             oc_card.append(w)
 
-        right_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=16)
-        mux_card, _ = make_card("Graphics MUX & power caps", "Default: Hybrid (BIOS MUX) • Ubuntu PRIME: on-demand")
+        mux_card, _ = make_card("Graphics mode", "Choose which GPU drives the display")
         self.gpu_mode_summary_lbl = make_label(
             "BIOS MUX: -- • Ubuntu PRIME: --",
             css_classes=("legion-mono-small", "legion-cyan-text"),
@@ -656,11 +664,15 @@ class LegionMainWindow(Gtk.ApplicationWindow):
             b = make_button(
                 label,
                 lambda _b, m=mode: self._run_async(f"GPU Mode -> {m}", lambda: self.client.set_gpu_mode(m)),
-                css_class="legion-pill",
+                css_class="legion-mode-tile",
             )
             self._mux_btns[mode] = b
             mux_pills.append(b)
         mux_card.append(mux_pills)
+        mux_card.add_css_class("legion-feature")
+        box.append(mux_card)
+
+        firmware_card, _ = make_card("Firmware power limits", "Limits provided by the Legion kernel bridge")
 
         self.gpu_wmi_ctgp = SliderRow(
             "Configurable TGP limit", 20, 115, 5, "W", "Default: BIOS Auto (100 W Perf / 115 W Max) • Range: 20 – 115 W",
@@ -678,19 +690,17 @@ class LegionMainWindow(Gtk.ApplicationWindow):
             accent="crimson",
         )
         for w in (self.gpu_wmi_ctgp, self.gpu_wmi_boost, self.gpu_wmi_temp):
-            mux_card.append(w)
+            firmware_card.append(w)
 
         self.gpu_proc_badge = make_badge("0 active", "neutral")
         proc_card, _ = make_card("Active GPU processes", "Compute and render processes on the dGPU", self.gpu_proc_badge)
         self.gpu_proc_list = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         proc_card.append(self.gpu_proc_list)
 
-        right_col.append(mux_card)
-        right_col.append(proc_card)
-
         cols.append(oc_card)
-        cols.append(right_col)
+        cols.append(firmware_card)
         box.append(cols)
+        box.append(proc_card)
         return box
 
     # --- Page 4: Display & HDR ---
@@ -699,14 +709,15 @@ class LegionMainWindow(Gtk.ApplicationWindow):
 
         self.disp_hdr_badge = make_badge("SDR", "neutral")
         mon_card, _ = make_card(
-            "Active Built-in Display",
-            "GNOME Wayland Session • org.gnome.Mutter.DisplayConfig (No Root Required)",
+            "Active display",
+            "Current resolution, refresh rate and color mode",
             self.disp_hdr_badge,
         )
+        mon_card.add_css_class("legion-feature")
         mon_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=18)
 
         bezel = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
-        bezel.add_css_class("legion-inset")
+        bezel.add_css_class("legion-display")
         bezel.set_size_request(260, 140)
         bezel.set_valign(Gtk.Align.CENTER)
         self.disp_res_lbl = make_label("-- × --", css_classes=("legion-mono-kpi",), xalign=0.5)
@@ -726,7 +737,7 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         info_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=10)
         info_col.set_hexpand(True)
         self.disp_connector_lbl = make_label("Connector: --", css_classes=("legion-row-title",))
-        self.disp_mode_lbl = make_label("Mode ID: --", css_classes=("legion-mono-small",))
+        self.disp_mode_lbl = make_label("Mode ID: --", wrap=True, css_classes=("legion-mono-small",))
         self.disp_color_lbl = make_label("Color Mode: --", css_classes=("legion-caption",))
         for w in (self.disp_connector_lbl, self.disp_mode_lbl, self.disp_color_lbl):
             r = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
@@ -741,16 +752,17 @@ class LegionMainWindow(Gtk.ApplicationWindow):
 
         cols = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
         cols.set_homogeneous(True)
+        cols.add_css_class("settings-columns")
 
-        wl_card, _ = make_card("Wayland Display Controls", "Immediate session D-Bus updates")
+        wl_card, _ = make_card("Color & refresh rate")
         self.disp_hdr_toggle = ToggleRow(
             "HDR Mode (BT2100 Wayland)",
-            "Default: OFF (SDR) • Toggle color-mode 2 (HDR) / 0 (SDR)",
+            "Use BT.2100 color on supported displays",
             lambda en: self._run_async(f"HDR -> {'ON' if en else 'OFF'}", lambda: self.client.set_hdr(en)),
         )
         self.disp_vrr_toggle = ToggleRow(
             "Variable Refresh Rate (VRR)",
-            "Default: OFF • Adaptive sync on supported built-in / DP panels",
+            "Match the refresh rate to the frame rate",
             lambda en: self._run_async(f"VRR -> {'ON' if en else 'OFF'}", lambda: self.client.set_vrr(en)),
         )
         hz_row = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
@@ -758,27 +770,17 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         hz_row.append(make_label("Refresh Rate", css_classes=("legion-row-title",), hexpand=True))
         self.disp_hz_pills = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=6)
         hz_row.append(self.disp_hz_pills)
-        for w in (self.disp_hdr_toggle, self.disp_vrr_toggle, hz_row):
+        for w in (self.disp_hdr_toggle, hz_row):
             wl_card.append(w)
 
-        od_card, _ = make_card("Hardware panel features", "Firmware display controls via kernel bridge")
+        od_card, _ = make_card("Panel response")
         self.disp_od_toggle = ToggleRow(
             "Panel Overdrive",
             "Reduces LCD pixel response time when supported by panel & BIOS",
             lambda en: self._run_async(f"Panel Overdrive -> {'ON' if en else 'OFF'}", lambda: self.client.set_overdrive(en)),
         )
-        note = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
-        note.add_css_class("legion-inset")
-        note.append(make_label("Wayland Session Info", css_classes=("legion-caption", "legion-cyan-text")))
-        note.append(
-            make_label(
-                "HDR, refresh rate, and VRR talk directly to GNOME Mutter over your user session D-Bus without root privileges.",
-                css_classes=("legion-caption",),
-                wrap=True,
-            )
-        )
+        od_card.append(self.disp_vrr_toggle)
         od_card.append(self.disp_od_toggle)
-        od_card.append(note)
 
         cols.append(wl_card)
         cols.append(od_card)
@@ -789,34 +791,44 @@ class LegionMainWindow(Gtk.ApplicationWindow):
     def _build_battery_page(self) -> Gtk.Box:
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
 
-        self.bat_badge = make_badge("--%", "ok")
+        self.bat_badge = make_badge("Detecting", "neutral")
         bat_card, _ = make_card(
             "Battery charge mode",
-            "Default: Normal (100%) • Conservation (~80% recommended on AC) • Rapid Charge",
+            "Choose a charging policy for this laptop.",
             self.bat_badge,
         )
+        bat_card.add_css_class("legion-feature")
         bat_pills = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
         bat_pills.set_homogeneous(True)
         self._bat_btns: dict[str, Gtk.Button] = {}
-        for mode, label in (
-            ("conservation", "Conservation (Limit ~60-80%)"),
-            ("normal", "Normal (Charge to 100%)"),
-            ("rapid", "Rapid Charge"),
+        for mode, label, description in (
+            ("conservation", "Conservation", "Limit the maximum charge"),
+            ("normal", "Normal", "Charge to 100%"),
+            ("rapid", "Rapid", "Charge faster"),
         ):
             b = make_button(
                 label,
                 lambda _b, m=mode: self._run_async(f"Battery Mode -> {m}", lambda: self.client.set_battery_mode(m)),
-                css_class="legion-pill",
+                css_class="legion-mode-tile",
             )
+            label_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=4)
+            label_box.append(make_label(label, css_classes=("legion-mode-title",)))
+            label_box.append(make_label(description, css_classes=("legion-caption",), wrap=True))
+            b.set_child(label_box)
+            b.set_size_request(-1, 56)
             self._bat_btns[mode] = b
             bat_pills.append(b)
+        self.charge_bar = Gtk.ProgressBar()
+        self.charge_bar.add_css_class("emerald")
+        bat_card.append(self.charge_bar)
         bat_card.append(bat_pills)
         box.append(bat_card)
 
         cols = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
         cols.set_homogeneous(True)
+        cols.add_css_class("settings-columns")
 
-        vpc_card, _ = make_card("Platform & keyboard toggles", "Stock laptop ACPI features and keyboard backlight")
+        vpc_card, _ = make_card("Keyboard, USB & camera")
         self.sys_usb_row = ToggleRow(
             "Always-on USB charging",
             "Keep USB-A port powered while suspended or off",
@@ -840,7 +852,7 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         for w in (self.sys_usb_row, self.sys_fn_row, self.sys_cam_row, self.sys_kbd_row):
             vpc_card.append(w)
 
-        wmi_card, _ = make_card("Firmware hardware locks", "Controlled via the Legion kernel bridge")
+        wmi_card, _ = make_card("Input locks & startup")
         self.sys_winkey_row = ToggleRow(
             "Win-Key lock",
             "Disable Super/Win key during fullscreen gaming",
@@ -869,14 +881,15 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=14)
 
         self.nv_badge = make_badge("Checking...", "neutral")
-        drv_card, _ = make_card("NVIDIA driver lifecycle", "Ubuntu official APT repository (-open kernel module)", self.nv_badge)
-        self.nv_summary_lbl = make_label("Checking installed NVIDIA driver status...", css_classes=("legion-caption",))
+        drv_card, _ = make_card("NVIDIA driver", "Manage the Ubuntu driver package", self.nv_badge)
+        drv_card.add_css_class("legion-feature")
+        self.nv_summary_lbl = make_label("Checking installed NVIDIA driver…", css_classes=("legion-caption",), wrap=True)
         drv_card.append(self.nv_summary_lbl)
 
         self.nv_job_box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=6)
         self.nv_job_box.add_css_class("legion-inset")
         j_hdr = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=8)
-        self.nv_job_lbl = make_label("Idle", css_classes=("legion-mono-small",), hexpand=True)
+        self.nv_job_lbl = make_label("Idle", wrap=True, css_classes=("legion-mono-small",), hexpand=True)
         self.nv_job_pct_lbl = make_label("0%", css_classes=("legion-mono-val",))
         j_hdr.append(self.nv_job_lbl)
         j_hdr.append(self.nv_job_pct_lbl)
@@ -911,6 +924,7 @@ class LegionMainWindow(Gtk.ApplicationWindow):
 
         cols = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=14)
         cols.set_homogeneous(True)
+        cols.add_css_class("settings-columns")
 
         guard_card, _ = make_card("Safe Driver Mode & PRIME", "Pre-GDM & runtime iGPU crash recovery")
         self.nv_safemode_row = ToggleRow(
@@ -995,6 +1009,7 @@ class LegionMainWindow(Gtk.ApplicationWindow):
 
     # --- Action Helpers ---
     def _set_toast(self, msg: str, err: bool = False) -> None:
+        self.toast_box.set_visible(bool(msg))
         self.toast_lbl.set_label(msg)
         if err:
             self.toast_box.add_css_class("err")
@@ -1507,59 +1522,56 @@ class LegionMainWindow(Gtk.ApplicationWindow):
         fc = snap.fan_curve
         on_bat = sys_st.ac_online is False
 
-        # Sidebar & Topbar
+        # Power and hardware status
         set_badge(self.daemon_badge, "Daemon active" if daemon_up else "Direct mode", "ok" if daemon_up else "neutral")
         set_badge(self.kmod_badge, "Bridge loaded" if pf.ext_module_loaded else "Bridge off", "ok" if pf.ext_module_loaded else "warn")
         self.hw_bios_lbl.set_label(f"BIOS: {snap.bios_version or '?'}")
-        self.hw_gpu_lbl.set_label(gpu.name or "Integrated Graphics")
-        self.hw_power_lbl.set_label("AC Online" if sys_st.ac_online else "On Battery (DC)")
+        self.hw_gpu_lbl.set_label(gpu.name or "Graphics unavailable")
+        self.hw_gpu_lbl.set_tooltip_text(gpu.name or None)
+        source = {True: "AC", False: "Battery", None: "Power unknown"}[sys_st.ac_online]
+        capacity = sys_st.battery_capacity_pct
+        set_badge(self.hw_power_lbl, f"{source} · {capacity}%" if capacity is not None else source,
+                  "ok" if sys_st.ac_online else "neutral")
 
-        f1 = pf.fans[0].rpm if len(pf.fans) > 0 else None
+        f1 = pf.fans[0].rpm if pf.fans else None
         f2 = pf.fans[1].rpm if len(pf.fans) > 1 else None
-        self.top_cpu_lbl.set_label(f"CPU {pf.cpu_temp_c or 0:.0f}°C")
-        self.top_gpu_lbl.set_label(f"GPU {gpu.temp_c or 0}°C • {gpu.power_draw_w or 0:.0f}W")
-        self.top_fan_lbl.set_label(f"FANS {f1 or 0}/{f2 or 0}")
 
-        # Overview KPIs
-        pl1 = pf.cpu_limits.get("ppt_pl1_spl")
-        pl2 = pf.cpu_limits.get("ppt_pl2_sppt")
-        pl_txt = f"PL1 {pl1.current_w if pl1 else '?'}W • PL2 {pl2.current_w if pl2 else '?'}W"
-        self.kpi_cpu.update_values(f"{pf.cpu_temp_c or 0:.1f} °C", pl_txt, (pf.cpu_temp_c or 0) / 100.0)
-        self.kpi_gpu.update_values(
-            f"{gpu.temp_c or 0} °C" if gpu.temp_c is not None else "iGPU / Idle",
-            f"{gpu.power_draw_w or 0:.1f} / {gpu.power_max_w or 115:.0f} W • +{gpu.core_offset_mhz or 0}/+{gpu.mem_offset_mhz or 0} MHz"
-            if gpu.driver_version
-            else f"MUX: {gpu.gpu_working_mode or 'hybrid'} (dGPU inactive)",
-            (gpu.power_draw_w or 0) / (gpu.power_max_w or 115.0),
-        )
-        self.kpi_fans.update_values(
-            f"{f1 or 0:,} RPM",
-            f"CPU {f1 or 0} • GPU {f2 or 0} • Curve {'on' if fc.enabled else 'off'}",
-            (f1 or 0) / 5400.0,
-        )
-        self.kpi_bat.update_values(
-            f"{sys_st.battery_capacity_pct or 0} %",
-            f"{'AC connected' if sys_st.ac_online else 'Battery'} • {sys_st.charge_mode.title()}",
-            (sys_st.battery_capacity_pct or 0) / 100.0,
-        )
+        limits = []
+        for name, key in (("PL1", "ppt_pl1_spl"), ("PL2", "ppt_pl2_sppt")):
+            limit = pf.cpu_limits.get(key)
+            if limit and limit.current_w is not None:
+                limits.append(f"{name} {limit.current_w} W")
+        limits.append("Curve on" if fc.enabled else "Curve off")
+        self.kpi_cpu.update(pf.cpu_temp_c, f1, "   ·   ".join(limits))
+        graphics = [gpu.gpu_working_mode or "Graphics"]
+        if gpu.power_draw_w is not None:
+            graphics.append(f"{gpu.power_draw_w:.1f} W")
+        if gpu.driver_version:
+            graphics.append(f"{gpu.core_offset_mhz or 0:+} / {gpu.mem_offset_mhz or 0:+} MHz")
+        self.kpi_gpu.update(gpu.temp_c, f2, "   ·   ".join(graphics))
 
         # Overview Thermal Mode Tiles
         cur_mode = pf.thermal_mode or "unknown"
-        set_badge(self.ov_mode_badge, f"Active: {cur_mode.title()}", "danger" if cur_mode == "extreme" else "info")
+        self.ov_mode_badge.set_visible(on_bat)
+        if on_bat:
+            set_badge(self.ov_mode_badge, "Connect AC for Performance, Extreme or Custom", "warn")
+        self.active_profile.set_label(f"{cur_mode.title()} profile  ·  {source}")
         avail = set(pf.available_modes or [])
         for key, btn in self._ov_mode_tiles.items():
             btn.remove_css_class("active")
             btn.remove_css_class("legion")
             if key == cur_mode:
                 btn.add_css_class("legion" if key == "extreme" else "active")
-            btn.set_sensitive(not avail or key in avail)
+            needs_ac = on_bat and key in {"performance", "extreme", "custom"}
+            btn.set_sensitive(not needs_ac and (not avail or key in avail))
+            btn.set_tooltip_text("Connect AC power to enable this profile" if needs_ac else None)
 
         # Overview Quick Controls
         tgt_s = f"{pf.fans[0].target_rpm} RPM" if (pf.fans and pf.fans[0].target_rpm) else f"Auto ({f1 or 0})"
         self.ov_fan_quick.set_value(tgt_s, sensitive=not on_bat)
         self.ov_fullspeed_row.set_state(pf.fan_full_speed, sensitive=not on_bat)
         self.ov_curve_row.set_state(fc.enabled, sensitive=not on_bat)
-        self.ov_bat_row.set_value(f"< {sys_st.charge_mode} >")
+        self.ov_bat_row.set_value(sys_st.charge_mode.title())
         self.ov_hdr_row.set_state(disp.hdr_enabled if disp else None, sensitive=disp is not None)
         self.ov_hz_row.set_value(f"{disp.refresh_hz:g} Hz" if disp else "n/a", sensitive=bool(disp and disp.available_refresh_rates))
         self.ov_oc_row.set_value(f"+{gpu.core_offset_mhz or 0} / +{gpu.mem_offset_mhz or 0}")
@@ -1741,7 +1753,14 @@ class LegionMainWindow(Gtk.ApplicationWindow):
                 self.disp_hz_pills.append(b)
 
         # Battery & Sys Page
-        set_badge(self.bat_badge, f"{sys_st.battery_capacity_pct or 0}% • {sys_st.charge_mode.upper()}", "ok")
+        self.charge_bar.set_visible(capacity is not None)
+        self.charge_bar.set_fraction((capacity or 0) / 100)
+        charge = [f"{capacity}%" if capacity is not None else "Charge unavailable"]
+        if sys_st.battery_status:
+            charge.append(sys_st.battery_status)
+        if sys_st.battery_power_w is not None:
+            charge.append(f"{sys_st.battery_power_w:.1f} W")
+        set_badge(self.bat_badge, "  ·  ".join(charge), "ok" if capacity is not None else "neutral")
         for m, btn in self._bat_btns.items():
             btn.remove_css_class("active")
             btn.remove_css_class("legion")

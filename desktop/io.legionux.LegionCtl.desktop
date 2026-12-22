@@ -16,7 +16,7 @@ Actions=tui;quiet;balanced;performance;
 
 [Desktop Action tui]
 Name=Open Terminal Dashboard (TUI)
-Exec=gnome-terminal -- /usr/local/bin/legionctl tui
+Exec=x-terminal-emulator -e /usr/local/bin/legionctl tui
 
 [Desktop Action quiet]
 Name=Switch to Quiet Mode
